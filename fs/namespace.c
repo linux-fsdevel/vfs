@@ -221,7 +221,10 @@ struct mnt_cover {
 	struct hlist_node pin;		/* mp->m_covers, keeps the mountpoint */
 	struct dentry *dentry;
 	struct mountpoint *mp;
-	struct rcu_head rcu;
+	union {
+		bool root;		/* mount sat on its parent's root */
+		struct rcu_head rcu;	/* valid once the cover is dropped */
+	};
 };
 
 static int mnt_alloc_id(struct mount *mnt)
@@ -927,11 +930,12 @@ static int get_mountpoint(struct dentry *dentry, struct pinned_mountpoint *m)
 	bool found;
 	int ret;
 
+	rwsem_assert_held_write(&namespace_sem);
+
 	if (d_mountpoint(dentry)) {
 		/* might be worth a WARN_ON() */
 		if (d_unlinked(dentry))
 			return -ENOENT;
-mountpoint:
 		read_seqlock_excl(&mount_lock);
 		found = lookup_mountpoint(dentry, m);
 		read_sequnlock_excl(&mount_lock);
@@ -939,17 +943,16 @@ mountpoint:
 			return 0;
 	}
 
-	if (!mp)
-		mp = kmalloc_obj(struct mountpoint);
+	mp = kmalloc_obj(struct mountpoint);
 	if (!mp)
 		return -ENOMEM;
 
 	/* Exactly one processes may set d_mounted */
 	ret = d_set_mounted(dentry);
 
-	/* Someone else set d_mounted? */
-	if (ret == -EBUSY)
-		goto mountpoint;
+	/* Only we set DCACHE_MOUNTED and namespace_sem is held. */
+	if (WARN_ON_ONCE(ret == -EBUSY))
+		return -ENOENT;
 
 	/* The dentry is not available as a mountpoint? */
 	if (ret)
@@ -1061,6 +1064,15 @@ static void umount_mnt(struct mount *mnt)
 }
 
 /*
+ * Is @m reached through the name of its mountpoint? A mount on the root
+ * of its parent isn't: the walk gets there by crossing onto the parent.
+ */
+static bool reached_by_name(const struct mount *m)
+{
+	return m->mnt_mountpoint != m->mnt_parent->mnt.mnt_root;
+}
+
+/*
  * @mnt is unmounted together with its parent and would have stayed attached
  * to it. Leave its cover behind before it is detached so that a lookup on the
  * parent at the mountpoint keeps finding a mount instead of what @mnt covered.
@@ -1074,6 +1086,7 @@ static void leave_cover(struct mount *mnt)
 	mnt->mnt_cover = NULL;
 	cover->dentry = mnt->mnt_mountpoint;
 	cover->mp = mnt->mnt_mp;
+	cover->root = !reached_by_name(mnt);
 	/* keeps the mountpoint once @mnt has let go of it */
 	hlist_add_head(&cover->pin, &cover->mp->m_covers);
 	hlist_add_head_rcu(&cover->node, &mnt->mnt_parent->mnt_covers);
@@ -2104,23 +2117,24 @@ static int do_umount(struct mount *mnt, int flags)
 }
 
 /*
- * __detach_mounts - lazily unmount all mounts on the specified dentry
+ * __detach_mounts - lazily unmount the mounts on the specified dentry
  *
  * During unlink, rmdir, and d_drop it is possible to loose the path
  * to an existing mountpoint, and wind up leaking the mount.
  * detach_mounts allows lazily unmounting those mounts instead of
  * leaking them.
  *
- * The dentry is unhashed before the mounts go so that no lookup finds
- * what they covered. The caller removes it for good afterwards.
+ * A cover on the root of its parent dies with the parent like an fd
+ * would for regular mounts.
  *
  * The caller may hold dentry->d_inode->i_rwsem.
  */
 void __detach_mounts(struct dentry *dentry)
 {
 	struct pinned_mountpoint mp = {};
+	bool removed = cant_mount(dentry);
+	struct hlist_node *node, *n;
 	struct mnt_cover *cover;
-	struct hlist_node *n;
 	struct mount *mnt;
 
 	guard(namespace_excl)();
@@ -2129,16 +2143,36 @@ void __detach_mounts(struct dentry *dentry)
 	if (!lookup_mountpoint(dentry, &mp))
 		return;
 
-	/* the name goes first, what covered it goes second */
-	d_drop(dentry);
+	/*
+	 * The name goes first, what covered it goes second. A walk that
+	 * found a removed name before won't find the mounts anymore and
+	 * DCACHE_UNCOVERED makes it fail instead of stepping onto what
+	 * they covered.
+	 */
+	spin_lock(&dentry->d_lock);
+	if (removed)
+		dentry->d_flags |= DCACHE_UNCOVERED;
+	__d_drop(dentry);
+	spin_unlock(&dentry->d_lock);
 	event++;
-	while (mp.node.next) {
-		mnt = hlist_entry(mp.node.next, struct mount, mnt_mp_list);
+	/* the mounts after the pin still need a look */
+	while ((node = mp.node.next)) {
+		mnt = hlist_entry(node, struct mount, mnt_mp_list);
+		if (removed && !reached_by_name(mnt)) {
+			/* it stays, move the pin past it */
+			hlist_del(&mp.node);
+			hlist_add_behind(&mp.node, node);
+			continue;
+		}
+		/* goes, umount_tree() takes it and its children off the list */
 		umount_tree(mnt, UMOUNT_COVER);
 	}
-	/* the dentry goes away, so do the covers left behind on it */
-	hlist_for_each_entry_safe(cover, n, &mp.mp->m_covers, pin)
+	hlist_for_each_entry_safe(cover, n, &mp.mp->m_covers, pin) {
+		/* same rule as for the mounts above */
+		if (removed && cover->root)
+			continue;
 		drop_cover(cover, &ex_mountpoints);
+	}
 	unpin_mountpoint(&mp);
 }
 
