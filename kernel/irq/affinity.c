@@ -8,11 +8,36 @@
 #include <linux/slab.h>
 #include <linux/cpu.h>
 #include <linux/group_cpus.h>
+#include <linux/sched/isolation.h>
 
 static void default_calc_sets(struct irq_affinity *affd, unsigned int affvecs)
 {
 	affd->nr_sets = 1;
 	affd->set_size[0] = affvecs;
+}
+
+/**
+ * irq_set_reserved_mask - Populate affinity mask for reserved pre/post vectors
+ * @dst:	Destination cpumask to populate
+ * @hk_mask:	Housekeeping cpumask for HK_TYPE_MANAGED_IRQ
+ * @hk_enabled:	True when HK_TYPE_MANAGED_IRQ isolation is active
+ *
+ * Confine unmanaged pre/post vectors (e.g. the NVMe admin queue) to
+ * housekeeping CPUs while still honouring irq_default_affinity when the
+ * intersection contains at least one online CPU.
+ */
+static void irq_set_reserved_mask(struct cpumask *dst,
+				  const struct cpumask *hk_mask,
+				  bool hk_enabled)
+{
+	if (!hk_enabled) {
+		cpumask_copy(dst, irq_default_affinity);
+		return;
+	}
+
+	if (!cpumask_and(dst, irq_default_affinity, hk_mask) ||
+	    !cpumask_intersects(dst, cpu_online_mask))
+		cpumask_copy(dst, hk_mask);
 }
 
 /**
@@ -25,8 +50,10 @@ static void default_calc_sets(struct irq_affinity *affd, unsigned int affvecs)
 struct irq_affinity_desc *
 irq_create_affinity_masks(unsigned int nvecs, struct irq_affinity *affd)
 {
-	unsigned int affvecs, curvec, usedvecs, i;
+	unsigned int affvecs, curvec, usedvecs, i, j;
 	struct irq_affinity_desc *masks = NULL;
+	const struct cpumask *hk_mask = housekeeping_cpumask(HK_TYPE_MANAGED_IRQ);
+	bool hk_enabled = housekeeping_enabled(HK_TYPE_MANAGED_IRQ);
 
 	/*
 	 * Determine the number of vectors which need interrupt affinities
@@ -62,7 +89,7 @@ irq_create_affinity_masks(unsigned int nvecs, struct irq_affinity *affd)
 
 	/* Fill out vectors at the beginning that don't need affinity */
 	for (curvec = 0; curvec < affd->pre_vectors; curvec++)
-		cpumask_copy(&masks[curvec].mask, irq_default_affinity);
+		irq_set_reserved_mask(&masks[curvec].mask, hk_mask, hk_enabled);
 
 	/*
 	 * Spread on present CPUs starting from affd->pre_vectors. If we
@@ -70,19 +97,28 @@ irq_create_affinity_masks(unsigned int nvecs, struct irq_affinity *affd)
 	 */
 	for (i = 0, usedvecs = 0; i < affd->nr_sets; i++) {
 		unsigned int nr_masks, this_vecs = affd->set_size[i];
-		struct cpumask *result = group_cpus_evenly(this_vecs, &nr_masks);
+		struct cpumask *result;
+		const struct cpumask *mask;
 
+		if (hk_enabled)
+			mask = hk_mask;
+		else
+			mask = cpu_possible_mask;
+
+		result = group_mask_cpus_evenly(this_vecs, mask,
+						&nr_masks);
 		if (!result) {
 			kfree(masks);
 			return NULL;
 		}
+		for (j = 0; j < this_vecs; j++)
+			cpumask_copy(&masks[curvec + j].mask,
+				     &result[j % nr_masks]);
 
-		for (int j = 0; j < nr_masks; j++)
-			cpumask_copy(&masks[curvec + j].mask, &result[j]);
 		kfree(result);
 
-		curvec += nr_masks;
-		usedvecs += nr_masks;
+		curvec += this_vecs;
+		usedvecs += this_vecs;
 	}
 
 	/* Fill out vectors at the end that don't need affinity */
@@ -91,7 +127,7 @@ irq_create_affinity_masks(unsigned int nvecs, struct irq_affinity *affd)
 	else
 		curvec = affd->pre_vectors + usedvecs;
 	for (; curvec < nvecs; curvec++)
-		cpumask_copy(&masks[curvec].mask, irq_default_affinity);
+		irq_set_reserved_mask(&masks[curvec].mask, hk_mask, hk_enabled);
 
 	/* Mark the managed interrupts */
 	for (i = affd->pre_vectors; i < nvecs - affd->post_vectors; i++)
@@ -117,8 +153,10 @@ unsigned int irq_calc_affinity_vectors(unsigned int minvec, unsigned int maxvec,
 
 	if (affd->calc_sets)
 		set_vecs = maxvec - resv;
+	else if (housekeeping_enabled(HK_TYPE_MANAGED_IRQ))
+		set_vecs = cpumask_weight(housekeeping_cpumask(HK_TYPE_MANAGED_IRQ));
 	else
 		set_vecs = cpumask_weight(cpu_possible_mask);
 
-	return resv + min(set_vecs, maxvec - resv);
+	return max(minvec, resv + min(set_vecs, maxvec - resv));
 }
