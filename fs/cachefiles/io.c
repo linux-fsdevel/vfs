@@ -81,6 +81,7 @@ static int cachefiles_read(struct netfs_cache_resources *cres,
 {
 	struct cachefiles_object *object;
 	struct cachefiles_kiocb *ki;
+	const struct cred *saved_cred;
 	struct file *file;
 	unsigned int old_nofs;
 	ssize_t ret = -ENOBUFS;
@@ -157,8 +158,11 @@ static int cachefiles_read(struct netfs_cache_resources *cres,
 	trace_cachefiles_read(object, file_inode(file), ki->iocb.ki_pos, len - skipped);
 	old_nofs = memalloc_nofs_save();
 	ret = cachefiles_inject_read_error();
-	if (ret == 0)
+	if (ret == 0) {
+		cachefiles_begin_secure(object->volume->cache, &saved_cred);
 		ret = vfs_iocb_iter_read(file, &ki->iocb, iter);
+		cachefiles_end_secure(object->volume->cache, saved_cred);
+	}
 	memalloc_nofs_restore(old_nofs);
 	switch (ret) {
 	case -EIOCBQUEUED:
@@ -287,6 +291,7 @@ int __cachefiles_write(struct cachefiles_object *object,
 {
 	struct cachefiles_cache *cache;
 	struct cachefiles_kiocb *ki;
+	const struct cred *saved_cred;
 	unsigned int old_nofs;
 	ssize_t ret;
 	size_t len = iov_iter_count(iter);
@@ -328,8 +333,11 @@ int __cachefiles_write(struct cachefiles_object *object,
 	trace_cachefiles_write(object, file_inode(file), ki->iocb.ki_pos, len);
 	old_nofs = memalloc_nofs_save();
 	ret = cachefiles_inject_write_error();
-	if (ret == 0)
+	if (ret == 0) {
+		cachefiles_begin_secure(cache, &saved_cred);
 		ret = vfs_iocb_iter_write(file, &ki->iocb, iter);
+		cachefiles_end_secure(cache, saved_cred);
+	}
 	memalloc_nofs_restore(old_nofs);
 	switch (ret) {
 	case -EIOCBQUEUED:
