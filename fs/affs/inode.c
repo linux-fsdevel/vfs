@@ -147,6 +147,10 @@ struct inode *affs_iget(struct super_block *sb, unsigned long ino)
 		inode->i_op = &affs_symlink_inode_operations;
 		inode->i_data.a_ops = &affs_symlink_aops;
 		break;
+	default:
+		affs_warning(sb, "read_inode", "unknown stype %d on inode %d",
+			     be32_to_cpu(tail->stype), block);
+		goto bad_inode;
 	}
 
 	inode_set_mtime(inode,
