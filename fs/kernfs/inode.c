@@ -149,12 +149,25 @@ static int kernfs_setattr_refresh(struct kernfs_node *kn, struct inode *inode,
 
 	kernfs_refresh_inode(kn, inode);
 
+	/*
+	 * ATTR_KILL_SUID without ATTR_FORCE is a chown, which picked
+	 * ATTR_KILL_SGID by the cached inode too.
+	 */
+	if ((ia_valid & (ATTR_KILL_SUID | ATTR_FORCE)) == ATTR_KILL_SUID) {
+		ia_valid &= ~ATTR_KILL_SGID;
+		ia_valid |= setattr_should_drop_sgid(&nop_mnt_idmap, inode);
+	}
+
 	if (ia_valid & (ATTR_KILL_SUID | ATTR_KILL_SGID)) {
 		iattr->ia_mode = inode->i_mode;
 		if (ia_valid & ATTR_KILL_SUID)
 			iattr->ia_mode &= ~S_ISUID;
 		if (ia_valid & ATTR_KILL_SGID)
 			iattr->ia_mode &= ~S_ISGID;
+
+		iattr->ia_valid &= ~ATTR_MODE;
+		if (iattr->ia_mode != inode->i_mode)
+			iattr->ia_valid |= ATTR_MODE;
 	}
 
 	/* may_setattr() would take kernfs_iattr_rwsem again */
