@@ -406,6 +406,31 @@ u32 map_id_up(struct uid_gid_map *map, u32 id)
 	return map_id_range_up(map, id, 1);
 }
 
+/*
+ * The uid, gid and projid maps of init_user_ns are statically initialized
+ * to a single identity extent covering [0, (u32)-2] and can never be
+ * written (proc_*_map_write() rejects namespaces without a parent).  A
+ * lookup in them therefore returns its input unchanged: every valid id maps
+ * to itself and (u32)-1, the only unmapped id, is returned as (u32)-1 which
+ * is exactly the lookup failure value.  As the maps never change, the
+ * smp_rmb() pairing with map_write() is not needed either.
+ */
+static inline u32 userns_map_id_down(const struct user_namespace *ns,
+				     const struct uid_gid_map *map, u32 id)
+{
+	if (ns == &init_user_ns)
+		return id;
+	return map_id_down(map, id);
+}
+
+static inline u32 userns_map_id_up(const struct user_namespace *ns,
+				   const struct uid_gid_map *map, u32 id)
+{
+	if (ns == &init_user_ns)
+		return id;
+	return map_id_up(map, id);
+}
+
 /**
  *	make_kuid - Map a user-namespace uid pair into a kuid.
  *	@ns:  User namespace that the uid is in
@@ -422,7 +447,7 @@ u32 map_id_up(struct uid_gid_map *map, u32 id)
 kuid_t make_kuid(struct user_namespace *ns, uid_t uid)
 {
 	/* Map the uid to a global kernel uid */
-	return KUIDT_INIT(map_id_down(&ns->uid_map, uid));
+	return KUIDT_INIT(userns_map_id_down(ns, &ns->uid_map, uid));
 }
 EXPORT_SYMBOL(make_kuid);
 
@@ -441,7 +466,7 @@ EXPORT_SYMBOL(make_kuid);
 uid_t from_kuid(struct user_namespace *targ, kuid_t kuid)
 {
 	/* Map the uid from a global kernel uid */
-	return map_id_up(&targ->uid_map, __kuid_val(kuid));
+	return userns_map_id_up(targ, &targ->uid_map, __kuid_val(kuid));
 }
 EXPORT_SYMBOL(from_kuid);
 
@@ -490,7 +515,7 @@ EXPORT_SYMBOL(from_kuid_munged);
 kgid_t make_kgid(struct user_namespace *ns, gid_t gid)
 {
 	/* Map the gid to a global kernel gid */
-	return KGIDT_INIT(map_id_down(&ns->gid_map, gid));
+	return KGIDT_INIT(userns_map_id_down(ns, &ns->gid_map, gid));
 }
 EXPORT_SYMBOL(make_kgid);
 
@@ -509,7 +534,7 @@ EXPORT_SYMBOL(make_kgid);
 gid_t from_kgid(struct user_namespace *targ, kgid_t kgid)
 {
 	/* Map the gid from a global kernel gid */
-	return map_id_up(&targ->gid_map, __kgid_val(kgid));
+	return userns_map_id_up(targ, &targ->gid_map, __kgid_val(kgid));
 }
 EXPORT_SYMBOL(from_kgid);
 
@@ -557,7 +582,7 @@ EXPORT_SYMBOL(from_kgid_munged);
 kprojid_t make_kprojid(struct user_namespace *ns, projid_t projid)
 {
 	/* Map the uid to a global kernel uid */
-	return KPROJIDT_INIT(map_id_down(&ns->projid_map, projid));
+	return KPROJIDT_INIT(userns_map_id_down(ns, &ns->projid_map, projid));
 }
 EXPORT_SYMBOL(make_kprojid);
 
@@ -576,7 +601,8 @@ EXPORT_SYMBOL(make_kprojid);
 projid_t from_kprojid(struct user_namespace *targ, kprojid_t kprojid)
 {
 	/* Map the uid from a global kernel uid */
-	return map_id_up(&targ->projid_map, __kprojid_val(kprojid));
+	return userns_map_id_up(targ, &targ->projid_map,
+				__kprojid_val(kprojid));
 }
 EXPORT_SYMBOL(from_kprojid);
 
