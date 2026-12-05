@@ -2582,7 +2582,8 @@ static ssize_t timerslack_ns_write(struct file *file, const char __user *buf,
 
 	if (p != current) {
 		rcu_read_lock();
-		if (!ns_capable(__task_cred(p)->user_ns, CAP_SYS_NICE)) {
+		if (!file_ns_capable(file, __task_cred(p)->user_ns, CAP_SYS_NICE) ||
+		    !ns_capable(__task_cred(p)->user_ns, CAP_SYS_NICE)) {
 			rcu_read_unlock();
 			count = -EPERM;
 			goto out;
