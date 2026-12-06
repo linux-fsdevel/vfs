@@ -98,6 +98,7 @@
 use kernel::{
     device::Device,
     fs::{
+        file,
         File,
         Kiocb, //
     },
@@ -218,7 +219,7 @@ impl MiscDevice for RustMiscDevice {
         let len = iov.copy_from_iter_vec(&mut inner.buffer, GFP_KERNEL)?;
 
         // Set position to zero so that future `read` calls will see the new contents.
-        *kiocb.ki_pos_mut() = 0;
+        *kiocb.ki_pos_mut() = file::Offset::from(0);
 
         Ok(len)
     }
