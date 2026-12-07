@@ -118,6 +118,41 @@ static void digest_cache_free(struct digest_cache *digest_cache)
 }
 
 /**
+ * digest_cache_init - Initialize the digest cache
+ * @digest_list_path: Path structure of the digest list
+ * @digest_cache: Digest cache being created
+ *
+ * Initialize the digest cache by calling digest_cache_populate() for regular
+ * files. Set the INVALID_CLEAR digest cache flag on transient error, or
+ * INVALID_KEEP on the remaining ones (considered permanent).
+ */
+static void digest_cache_init(struct path *digest_list_path,
+			      struct digest_cache *digest_cache)
+{
+	struct inode *inode;
+	bool retry = true;
+	int ret = 0;
+
+	inode = d_backing_inode(digest_list_path->dentry);
+	if (S_ISREG(inode->i_mode))
+		ret = digest_cache_populate(digest_list_path, digest_cache);
+
+	if (ret < 0) {
+		if (ret == -ENOMEM || ret == -ETXTBSY || ret == -EBUSY ||
+		    ret == -EAGAIN || ret == -EINTR || ret == -ENOKEY) {
+			set_bit(INVALID_CLEAR, &digest_cache->flags);
+		} else {
+			set_bit(INVALID_KEEP, &digest_cache->flags);
+			retry = false;
+		}
+
+		pr_debug("Failed to initialize digest cache %s:%llu ret: %d (%s)\n",
+			 digest_cache->path_str, digest_cache->serial, ret,
+			 (retry) ? "retry" : "keep");
+	}
+}
+
+/**
  * digest_cache_alloc_init - Allocate and initialize a new digest cache
  * @path_str: Path string of the digest list
  * @filename: Digest list file name (can be NULL)
@@ -203,6 +238,8 @@ digest_cache_init_wait_check(struct file *file_user,
 		}
 		goto out;
 	}
+
+	digest_cache_init(digest_list_path, digest_cache);
 
 	/* Notify initialization complete. */
 	clear_and_wake_up_bit(INIT_IN_PROGRESS, &digest_cache->flags);

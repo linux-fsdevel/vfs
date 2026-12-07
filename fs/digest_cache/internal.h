@@ -12,11 +12,29 @@
 
 #include <linux/fsnotify_backend.h>
 #include <linux/digest_cache.h>
+#include <linux/workqueue.h>
 
 /* Digest cache bits in flags. */
 #define INIT_IN_PROGRESS	0 /* Digest cache being initialized. */
 #define INVALID_KEEP		1 /* Digest cache invalid (keep dig_owner). */
 #define INVALID_CLEAR		2 /* Digest cache invalid (clear dig_owner). */
+
+/**
+ * struct digest_cache_read_work - Structure to schedule reading a digest list
+ * @work: Work structure
+ * @file: File descriptor of the digest list to read
+ * @data: Digest list data (updated)
+ * @ret: Return value from kernel_read_file() (updated)
+ *
+ * This structure contains the necessary information to schedule reading a
+ * digest list.
+ */
+struct digest_cache_read_work {
+	struct work_struct work;
+	struct file *file;
+	void *data;
+	int ret;
+};
 
 /**
  * struct digest_cache_entry - Entry of a digest cache hash table
@@ -203,5 +221,13 @@ void digest_cache_htable_free(struct digest_cache *digest_cache);
 /* parsers.c */
 int digest_cache_parse_digest_list(struct digest_cache *digest_cache,
 				   const u8 *data, size_t data_len);
+
+/* populate.c */
+struct digest_cache *digest_cache_from_file(struct file *file);
+int digest_cache_populate(struct path *digest_list_path,
+			  struct digest_cache *digest_cache);
+
+/* modsig.c */
+size_t digest_cache_strip_modsig(const u8 *data, size_t data_len);
 
 #endif /* _DIGEST_CACHE_INTERNAL_H */

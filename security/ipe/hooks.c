@@ -160,6 +160,10 @@ int ipe_kernel_read_file(struct file *file, enum kernel_read_file_id id,
 	case READING_X509_CERTIFICATE:
 		op = IPE_OP_X509;
 		break;
+	case READING_DIGEST_LIST:
+		/* No dedicated operation yet, use the global default action. */
+		op = IPE_OP_INVALID;
+		break;
 	default:
 		op = IPE_OP_INVALID;
 		WARN(1, "no rule setup for kernel_read_file enum %d", id);
