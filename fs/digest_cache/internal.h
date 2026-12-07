@@ -13,6 +13,11 @@
 #include <linux/fsnotify_backend.h>
 #include <linux/digest_cache.h>
 
+/* Digest cache bits in flags. */
+#define INIT_IN_PROGRESS	0 /* Digest cache being initialized. */
+#define INVALID_KEEP		1 /* Digest cache invalid (keep dig_owner). */
+#define INVALID_CLEAR		2 /* Digest cache invalid (clear dig_owner). */
+
 /**
  * struct digest_cache - Digest cache
  * @rcu: RCU head for freeing the digest cache after the grace period
@@ -20,6 +25,7 @@
  * @path_str: Path of the digest list the digest cache was created from
  * @serial: Serial number
  * @seq_num: Sequence number for global changes
+ * @flags: Control flags
  *
  * This structure represents a cache of digests extracted from a digest list.
  */
@@ -29,6 +35,7 @@ struct digest_cache {
 	char *path_str;
 	u64 serial;
 	u64 seq_num;
+	unsigned long flags;
 };
 
 /**

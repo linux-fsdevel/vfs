@@ -147,6 +147,7 @@ static struct digest_cache *digest_cache_alloc_init(const char *path_str,
 	refcount_set(&digest_cache->ref_count, 1);
 	digest_cache->serial = atomic64_inc_return(&digest_cache_next_serial);
 	digest_cache->seq_num = seq_num;
+	digest_cache->flags = BIT(INIT_IN_PROGRESS);
 
 	ret = xa_insert(&digest_cache_serials,
 			(unsigned long)digest_cache->serial, digest_cache,
@@ -160,6 +161,57 @@ static struct digest_cache *digest_cache_alloc_init(const char *path_str,
 	pr_debug("New digest cache %s:%llu (ref count: %d)\n",
 		 digest_cache->path_str, digest_cache->serial,
 		 refcount_read(&digest_cache->ref_count));
+
+	return digest_cache;
+}
+
+/**
+ * digest_cache_init_wait_check - Init or wait for digest cache initialization
+ * @file_user: File descriptor of the inode the digest cache will be used for
+ * @digest_list_path: Path structure of the digest list
+ * @digest_cache: Digest cache being created
+ * @init: Whether the digest cache should be initialized
+ *
+ * If the @init parameter is true, this function clears the INIT_IN_PROGRESS bit
+ * in the digest cache flags and wakes up the waiters. Otherwise, it waits for
+ * the INIT_IN_PROGRESS bit to be cleared. Finally, it checks if the initialized
+ * digest cache has the INVALID_KEEP or INVALID_CLEAR bits set, and releases the
+ * digest cache and returns NULL to the caller if they were.
+ *
+ * Return: The passed digest cache if valid, NULL otherwise.
+ */
+static struct digest_cache *
+digest_cache_init_wait_check(struct file *file_user,
+			     struct path *digest_list_path,
+			     struct digest_cache *digest_cache, bool init)
+{
+	if (!digest_cache)
+		return NULL;
+
+	if (!init) {
+		pr_debug("Digest cache %s:%llu, waiting for initialization\n",
+			 digest_cache->path_str, digest_cache->serial);
+		/* Pairs with clear_and_wake_up_bit() in the initializer. */
+		if (wait_on_bit(&digest_cache->flags, INIT_IN_PROGRESS,
+				TASK_KILLABLE)) {
+			digest_cache_put(digest_cache);
+			return NULL;
+		}
+		goto out;
+	}
+
+	/* Notify initialization complete. */
+	clear_and_wake_up_bit(INIT_IN_PROGRESS, &digest_cache->flags);
+	pr_debug("Digest cache %s:%llu, initialization completed\n",
+		 digest_cache->path_str, digest_cache->serial);
+out:
+	if (test_bit(INVALID_KEEP, &digest_cache->flags) ||
+	    test_bit(INVALID_CLEAR, &digest_cache->flags)) {
+		pr_debug("Digest cache %s:%llu is invalid, don't return it\n",
+			 digest_cache->path_str, digest_cache->serial);
+		digest_cache_put(digest_cache);
+		return NULL;
+	}
 
 	return digest_cache;
 }
@@ -309,7 +361,8 @@ static void digest_cache_end_query(struct digest_cache_mark *dig_mark_user)
  * than zero. If either the request inode or the digest list inode check fails,
  * this function returns NULL.
  *
- * If the previous checks succeeded and dig_owner is NULL in the inode mark,
+ * After the checks, if dig_owner exists and has the INVALID_CLEAR flag set,
+ * this function releases and clears it. If dig_owner is NULL in the inode mark,
  * this function creates a new digest cache with reference count set to 1, sets
  * it to dig_owner (consumes the reference) and consequently increments again
  * the digest cache reference count for the reference returned to the caller.
@@ -331,6 +384,7 @@ struct digest_cache *digest_cache_create(struct file *file_user,
 	struct digest_cache_mark *dig_mark_user = NULL, *dig_mark;
 	struct path digest_list_path;
 	struct inode *inode;
+	bool init = false;
 	int ret;
 
 	ret = digest_cache_get_path(file_user, base_path, base_path_str,
@@ -353,6 +407,12 @@ struct digest_cache *digest_cache_create(struct file *file_user,
 	if (dig_mark->num_requests)
 		goto out_unlock;
 
+	if (dig_mark->dig_owner &&
+	    test_bit(INVALID_CLEAR, &dig_mark->dig_owner->flags)) {
+		digest_cache_put(dig_mark->dig_owner);
+		WRITE_ONCE(dig_mark->dig_owner, NULL);
+	}
+
 	if (!dig_mark->dig_owner) {
 		/* Ref. count is already 1 for dig_owner. */
 		new_cache = digest_cache_alloc_init(base_path_str, filename,
@@ -362,6 +422,7 @@ struct digest_cache *digest_cache_create(struct file *file_user,
 
 		/* For quick check of the pointer, without taking dig_mutex. */
 		WRITE_ONCE(dig_mark->dig_owner, new_cache);
+		init = true;
 	}
 
 	/* Increment ref. count for reference returned to the caller. */
@@ -370,6 +431,11 @@ out_unlock:
 	mutex_unlock(&dig_mark->dig_mutex);
 out_mark:
 	digest_cache_put_mark(dig_mark);
+
+	/* Release the path after digest cache initialization is complete. */
+	digest_cache = digest_cache_init_wait_check(file_user,
+						    &digest_list_path,
+						    digest_cache, init);
 out:
 	digest_cache_end_query(dig_mark_user);
 	path_put(&digest_list_path);
