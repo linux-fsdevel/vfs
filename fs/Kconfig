@@ -17,13 +17,23 @@ config VALIDATE_FS_PARSER
 
 config FS_IOMAP
 	bool
+        help
+	  iomap is a filesystem library for handling common file operations.
+	  iomap only handles mapping and I/O.
+	  Filesystems must still call out to the VFS to check input parameters
+	  and file state before initiating an I/O operations.
 
 # Stackable filesystems
 config FS_STACK
 	bool
+	help
+	  A stackable filesystem is a file system that does not store data itself.
 
 config BUFFER_HEAD
 	bool
+	help
+	  Linux uses buffer heads to maintain state about individual filesystem blocks.
+	  HEADS UP Buffer heads are deprecated and new filesystems should use iomap instead.
 
 # old blockdev_direct_IO implementation.  Use iomap for new code instead
 config LEGACY_DIRECT_IO
