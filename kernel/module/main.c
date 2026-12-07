@@ -3431,7 +3431,7 @@ static int early_mod_check(struct load_info *info, int flags)
  * zero, and we rely on this for optional sections.
  */
 static int load_module(struct load_info *info, const char __user *uargs,
-		       int flags)
+		       const char *kargs, int flags)
 {
 	struct module *mod;
 	bool module_allocated = false;
@@ -3534,7 +3534,13 @@ static int load_module(struct load_info *info, const char __user *uargs,
 	flush_module_icache(mod);
 
 	/* Now copy in args */
-	args = strndup_user(uargs, ~0UL >> 1);
+	if (kargs) {
+		args = kstrdup(kargs, GFP_KERNEL);
+		if (!args)
+			args = ERR_PTR(-ENOMEM);
+	} else {
+		args = strndup_user(uargs, ~0UL >> 1);
+	}
 	if (IS_ERR(args)) {
 		err = PTR_ERR(args);
 		goto free_arch_cleanup;
@@ -3664,7 +3670,7 @@ SYSCALL_DEFINE3(init_module, void __user *, umod,
 		return err;
 	}
 
-	return load_module(&info, uargs, 0);
+	return load_module(&info, uargs, NULL, 0);
 }
 
 struct idempotent {
@@ -3751,7 +3757,8 @@ static int idempotent_wait_for_completion(struct idempotent *u)
 	return u->ret;
 }
 
-static int init_module_from_file(struct file *f, const char __user * uargs, int flags)
+static int init_module_from_file(struct file *f, const char __user *uargs,
+				 const char *kargs, int flags)
 {
 	bool compressed = !!(flags & MODULE_INIT_COMPRESSED_FILE);
 	struct load_info info = { };
@@ -3787,10 +3794,11 @@ static int init_module_from_file(struct file *f, const char __user * uargs, int 
 		info.len = len;
 	}
 
-	return load_module(&info, uargs, flags);
+	return load_module(&info, uargs, kargs, flags);
 }
 
-static int idempotent_init_module(struct file *f, const char __user * uargs, int flags)
+static int idempotent_init_module(struct file *f, const char __user *uargs,
+				  const char *kargs, int flags)
 {
 	struct idempotent idem;
 
@@ -3799,7 +3807,7 @@ static int idempotent_init_module(struct file *f, const char __user * uargs, int
 
 	/* Are we the winners of the race and get to do this? */
 	if (!idempotent(&idem, file_inode(f))) {
-		int ret = init_module_from_file(f, uargs, flags);
+		int ret = init_module_from_file(f, uargs, kargs, flags);
 		return idempotent_complete(&idem, ret);
 	}
 
@@ -3809,23 +3817,46 @@ static int idempotent_init_module(struct file *f, const char __user * uargs, int
 	return idempotent_wait_for_completion(&idem);
 }
 
-SYSCALL_DEFINE3(finit_module, int, fd, const char __user *, uargs, int, flags)
+static int finit_module_check(int fd, const char __user *uargs,
+			      const char *kargs, int flags)
 {
 	int err = may_init_module();
+
 	if (err)
 		return err;
 
-	pr_debug("finit_module: fd=%d, uargs=%p, flags=%i\n", fd, uargs, flags);
+	pr_debug("finit_module: fd=%d, uargs=%p, kargs=%p, flags=%i\n", fd,
+		 uargs, kargs, flags);
 
 	if (flags & ~(MODULE_INIT_IGNORE_MODVERSIONS
 		      |MODULE_INIT_IGNORE_VERMAGIC
 		      |MODULE_INIT_COMPRESSED_FILE))
 		return -EINVAL;
 
+	return 0;
+}
+
+int ksys_finit_module(struct file *f, const char *kargs, int flags)
+{
+	int err = finit_module_check(-1, NULL, kargs, flags);
+
+	if (err)
+		return err;
+
+	return idempotent_init_module(f, NULL, kargs ?: "", flags);
+}
+
+SYSCALL_DEFINE3(finit_module, int, fd, const char __user *, uargs, int, flags)
+{
+	int err = finit_module_check(fd, uargs, NULL, flags);
+
+	if (err)
+		return err;
+
 	CLASS(fd, f)(fd);
 	if (fd_empty(f))
 		return -EBADF;
-	return idempotent_init_module(fd_file(f), uargs, flags);
+	return idempotent_init_module(fd_file(f), uargs, NULL, flags);
 }
 
 /* Keep in sync with MODULE_FLAGS_BUF_SIZE !!! */
