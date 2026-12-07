@@ -37,6 +37,26 @@
 #define DIG_EV_INFO_NAME_SELF "self"
 
 /**
+ * struct digest_cache_result - Digest cache lookup result
+ * @list: Entry in the request inode lookup result list
+ * @algo: Algorithm of the digest looked up
+ * @type: Type of the digest looked up
+ * @serial: Serial of the found digest cache
+ *
+ * This structure contains the serial of the digest cache found by the last
+ * successful lookup of a digest with algorithm @algo and type @type for the
+ * request inode. Lookups of different digests of the same file can find
+ * different digest caches, if the digest lists are taken from a directory,
+ * hence there is one lookup result per digest algorithm and type.
+ */
+struct digest_cache_result {
+	struct hlist_node list;
+	enum hash_algo algo;
+	enum digest_cache_types type;
+	u64 serial;
+};
+
+/**
  * struct digest_cache_ev_info - Info about an fsnotify event
  * @bit: Event bit
  * @name: Event name
@@ -203,6 +223,8 @@ struct digest_cache {
  * @dig_mutex: Protects the other fields except for @mark
  * @num_requests: Number of in-flight digest lookup requests (num tasks limit)
  * @flags: Inode-specific flags
+ * @results: Lookup results for the inode, one per digest algorithm and type
+ * @xattr_gen: Generation of the inode xattr, incremented on FS_ATTRIB
  *
  * This structure contains a reference to the created digest cache, protected
  * by a mutex. It also contains inode-specific flags.
@@ -213,6 +235,8 @@ struct digest_cache_mark {
 	struct mutex dig_mutex;
 	unsigned int num_requests;
 	u32 flags;
+	struct hlist_head results;
+	u64 xattr_gen;
 };
 
 extern struct fsnotify_group *digest_cache_group;
@@ -373,5 +397,19 @@ int digest_cache_handle_inode_event(struct fsnotify_mark *mark, u32 mask,
 				    const struct qstr *file_name, u32 cookie);
 bool digest_cache_check_reset(struct digest_cache *digest_cache,
 			      bool check_path);
+
+/* result.c */
+void digest_cache_result_set(struct file *file_user,
+			     struct digest_cache_mark *dig_mark, u64 xattr_gen,
+			     enum hash_algo algo, enum digest_cache_types type,
+			     u64 digest_cache_serial);
+struct digest_cache *
+digest_cache_result_get(struct file *file_user,
+			struct digest_cache_mark *dig_mark, enum hash_algo algo,
+			enum digest_cache_types type, bool check_path);
+void digest_cache_result_changed(const char *filename,
+				 unsigned int filename_len,
+				 struct digest_cache_mark *dig_mark);
+void digest_cache_result_free(struct digest_cache_mark *dig_mark);
 
 #endif /* _DIGEST_CACHE_INTERNAL_H */

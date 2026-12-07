@@ -73,6 +73,10 @@ bool digest_cache_managed_file(struct file *file);
 u64 digest_cache_lookup_digest(struct file *file_user, const u8 *digest,
 			       enum hash_algo algo,
 			       enum digest_cache_types type);
+bool digest_cache_lookup_revalidate(struct file *file_user,
+				    enum hash_algo algo,
+				    enum digest_cache_types type,
+				    u64 digest_cache_serial, bool check_path);
 int digest_cache_verif_set(struct file *file, const char *verif_id,
 			   const void *data, size_t data_len, gfp_t flags);
 ssize_t digest_cache_verif_read(u64 digest_cache_serial, const char *verif_id,
@@ -125,6 +129,15 @@ static inline u64 digest_cache_lookup_digest(struct file *file_user,
 					     enum digest_cache_types type)
 {
 	return 0;
+}
+
+static inline bool digest_cache_lookup_revalidate(struct file *file_user,
+						  enum hash_algo algo,
+						  enum digest_cache_types type,
+						  u64 digest_cache_serial,
+						  bool check_path)
+{
+	return true;
 }
 
 static inline int digest_cache_verif_set(struct file *file,

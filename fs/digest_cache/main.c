@@ -62,6 +62,7 @@ struct digest_cache_mark *digest_cache_get_mark(struct inode *inode, bool alloc)
 		return NULL;
 
 	mutex_init(&dig_mark->dig_mutex);
+	INIT_HLIST_HEAD(&dig_mark->results);
 
 	fsnotify_init_mark(&dig_mark->mark, digest_cache_group);
 	dig_mark->mark.flags |= FSNOTIFY_MARK_FLAG_NO_IREF;
@@ -600,6 +601,7 @@ static void digest_cache_free_mark(struct fsnotify_mark *inode_mark)
 	struct digest_cache_mark *dig_mark;
 
 	dig_mark = digest_cache_mark_inode(inode_mark);
+	digest_cache_result_free(dig_mark);
 	mutex_destroy(&dig_mark->dig_mutex);
 	if (dig_mark->dig_owner) {
 		set_bit(RESET, &dig_mark->dig_owner->flags);

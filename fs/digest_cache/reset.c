@@ -96,9 +96,14 @@ int digest_cache_handle_inode_event(struct fsnotify_mark *mark, u32 mask,
 
 	/* trusted.digest_cache.prefetch may have changed, force new check. */
 	if ((mask & FS_ATTRIB) && !(mask & FS_EVENT_ON_CHILD)) {
-		if (S_ISDIR(inode->i_mode))
+		if (S_ISDIR(inode->i_mode)) {
 			dig_mark->flags &= ~(BIT(DIG_PREFETCH_ENABLED) |
 					     BIT(DIG_PREFETCH_CHECKED));
+		} else {
+			/* trusted.digest_cache.list may have changed. */
+			digest_cache_result_changed(file_name_str,
+						    file_name_len, dig_mark);
+		}
 	}
 	mutex_unlock(&dig_mark->dig_mutex);
 

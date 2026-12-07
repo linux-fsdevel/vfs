@@ -301,7 +301,7 @@ out:
 EXPORT_SYMBOL_GPL(digest_cache_lookup_digest_noretry);
 
 /**
- * digest_cache_lookup_digest - Retrieve digest cache and search a digest
+ * _digest_cache_lookup_digest - Retrieve digest cache and search a digest
  * @file_user: File descriptor of the inode whose digest is looked up
  * @digest: Digest to search
  * @algo: Algorithm of the digest to search
@@ -319,25 +319,16 @@ EXPORT_SYMBOL_GPL(digest_cache_lookup_digest_noretry);
  * It retries the above up to HTABLE_LOOKUP_MAX_ATTEMPTS times, if
  * digest_cache_lookup_digest_noretry() returns -EAGAIN.
  *
- * Callers must not hold the inode lock of the request inode, due to possible
- * lock inversion with other VFS operations (e.g. rename).
- *
  * Return: The digest cache serial if the digest is found, zero if not.
  */
-u64 digest_cache_lookup_digest(struct file *file_user, const u8 *digest,
-			       enum hash_algo algo,
-			       enum digest_cache_types type)
+static u64 _digest_cache_lookup_digest(struct file *file_user,
+				       const u8 *digest, enum hash_algo algo,
+				       enum digest_cache_types type)
 {
 	struct digest_cache *digest_cache;
 	unsigned int num_attempts = 0;
 	u64 found_serial;
 	int ret;
-
-	if (!S_ISREG(file_inode(file_user)->i_mode) ||
-	    digest_cache_managed_file(file_user))
-		return 0;
-
-	lockdep_assert_not_held(&file_inode(file_user)->i_rwsem);
 
 	do {
 		digest_cache = digest_cache_get(file_user);
@@ -354,6 +345,85 @@ u64 digest_cache_lookup_digest(struct file *file_user, const u8 *digest,
 		digest_cache_put(digest_cache);
 	} while (ret == -EAGAIN && ++num_attempts < HTABLE_LOOKUP_MAX_ATTEMPTS);
 
+	return found_serial;
+}
+
+/**
+ * digest_cache_lookup_digest - Search a digest and track the lookup result
+ * @file_user: File descriptor of the inode whose digest is looked up
+ * @digest: Digest to search
+ * @algo: Algorithm of the digest to search
+ * @type: Digest type
+ *
+ * This function first searches the digest in the digest cache of the lookup
+ * result for @algo and @type of the request inode, if the lookup result is
+ * still valid, and returns its serial if the digest is found. For performance
+ * reasons, it does not check if the digest cache is attached to its path.
+ *
+ * Otherwise, it samples the generation of the request inode xattr and calls
+ * _digest_cache_lookup_digest() to perform the full lookup. If the digest was
+ * found, it calls digest_cache_result_set() to store the digest cache serial
+ * in the lookup result for @algo and @type of the request inode, unless the
+ * xattr generation changed meanwhile.
+ *
+ * Callers can later check if the lookup result is still valid by calling
+ * digest_cache_lookup_revalidate() with the same @algo and @type and the
+ * returned serial. Callers can specify at this point if they want to check if
+ * the digest cache is attached to its path.
+ *
+ * Callers must not hold the inode lock of the request inode, due to possible
+ * lock inversion with other VFS operations (e.g. rename).
+ *
+ * Return: The digest cache serial if the digest is found, zero if not.
+ */
+u64 digest_cache_lookup_digest(struct file *file_user, const u8 *digest,
+			       enum hash_algo algo,
+			       enum digest_cache_types type)
+{
+	struct digest_cache *digest_cache, *found;
+	struct digest_cache_mark *dig_mark;
+	u64 found_serial = 0;
+	u64 xattr_gen;
+
+	if (!S_ISREG(file_inode(file_user)->i_mode) ||
+	    digest_cache_managed_file(file_user))
+		return 0;
+
+	lockdep_assert_not_held(&file_inode(file_user)->i_rwsem);
+
+	/* Attach the mark first, to receive the events during the lookup. */
+	dig_mark = digest_cache_get_mark(file_inode(file_user), true);
+	if (!dig_mark)
+		return 0;
+
+	/* Fast path: search in the digest cache of a valid lookup result. */
+	digest_cache = digest_cache_result_get(file_user, dig_mark, algo, type,
+					       false);
+	if (digest_cache) {
+		found = digest_cache_htable_lookup(file_user, digest_cache,
+						   digest, algo, type);
+		if (!IS_ERR_OR_NULL(found))
+			found_serial = found->serial;
+
+		digest_cache_put(digest_cache);
+
+		/* The lookup result already contains the serial. */
+		if (found_serial)
+			goto out;
+	}
+
+	/* Before reading trusted.digest_cache.list during the lookup. */
+	mutex_lock(&dig_mark->dig_mutex);
+	xattr_gen = dig_mark->xattr_gen;
+	mutex_unlock(&dig_mark->dig_mutex);
+
+	found_serial = _digest_cache_lookup_digest(file_user, digest, algo,
+						   type);
+	if (found_serial)
+		digest_cache_result_set(file_user, dig_mark, xattr_gen, algo,
+					type, found_serial);
+out:
+	digest_cache_put_mark(dig_mark);
 	return found_serial;
 }
 EXPORT_SYMBOL_GPL(digest_cache_lookup_digest);
