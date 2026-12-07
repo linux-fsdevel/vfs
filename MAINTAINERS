@@ -10659,6 +10659,8 @@ M:	Roberto Sassu <roberto.sassu@huawei.com>
 L:	linux-fsdevel@vger.kernel.org
 S:	Maintained
 F:	Documentation/ABI/testing/sysfs-kernel-digest_cache
+F:	Documentation/admin-guide/digest_cache.rst
+F:	Documentation/filesystems/digest_cache/
 F:	fs/digest_cache/
 F:	include/linux/digest_cache.h
 F:	tools/testing/selftests/digest_cache/

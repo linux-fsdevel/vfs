@@ -59,6 +59,7 @@ filesystem implementations.
    fscrypt
    fsverity
    netfs_library
+   digest_cache/index
 
 Filesystems
 ===========
