@@ -200,6 +200,7 @@ static struct digest_cache *digest_cache_alloc_init(const char *path_str,
 	INIT_LIST_HEAD(&digest_cache->verif_data);
 	INIT_LIST_HEAD(&digest_cache->dir_entries);
 	spin_lock_init(&digest_cache->lock);
+	atomic_set(&digest_cache->dir_entries_added, 0);
 
 	ret = xa_insert(&digest_cache_serials,
 			(unsigned long)digest_cache->serial, digest_cache,

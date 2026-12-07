@@ -51,6 +51,11 @@ static bool digest_cache_dir_iter(struct dir_context *__ctx, const char *name,
 	if (d_type != DT_REG)
 		return true;
 
+	if (ctx->digest_cache->dir_num_entries == INT_MAX - 1) {
+		ctx->ret = -E2BIG;
+		return false;
+	}
+
 	new_entry = kmalloc(struct_size(new_entry, name, namelen + 1),
 			    GFP_KERNEL);
 	if (!new_entry) {
@@ -62,6 +67,8 @@ static bool digest_cache_dir_iter(struct dir_context *__ctx, const char *name,
 	new_entry->name[namelen] = '\0';
 	new_entry->seq_num = UINT_MAX;
 	new_entry->digest_cache = NULL;
+	new_entry->cur_entries_added = 0;
+	ctx->digest_cache->dir_num_entries++;
 
 	if (new_entry->name[0] < '0' || new_entry->name[0] > '9')
 		goto out;
@@ -114,6 +121,10 @@ int digest_cache_dir_add_entries(struct path *digest_list_path,
 	};
 	int ret;
 
+	ret = digest_cache_dir_htable_init(digest_cache);
+	if (ret < 0)
+		return ret;
+
 	dir_file = kernel_file_open(digest_list_path, O_RDONLY,
 				    digest_cache_cred);
 	if (IS_ERR(dir_file)) {
@@ -148,7 +159,17 @@ int digest_cache_dir_add_entries(struct path *digest_list_path,
  * digest cache. If pinning fails, it releases the reference returned by
  * digest_cache_create().
  *
- * Return: The directory entry digest cache pointer on success, NULL otherwise.
+ * Then, after pinning, this function calls digest_cache_dir_htable_add() to
+ * associate the file digest cache digests to the respective file digest caches
+ * in the directory digest cache hash table.
+ *
+ * Finally, it increases the number of directory entries added and stores the
+ * number in the directory entry under the directory digest cache spinlock.
+ * Incrementing the number of directory entries for which the digests were
+ * indexed is done with release, to ensure that digest_cache_dir_lookup_digest()
+ * sees the updated value before lookup.
+ *
+ * Return: A digest cache pointer on success, NULL otherwise.
  */
 static struct digest_cache *
 digest_cache_dir_entry_create(struct file *file_user,
@@ -157,6 +178,8 @@ digest_cache_dir_entry_create(struct file *file_user,
 			      struct digest_cache_dir_entry *dir_entry)
 {
 	struct digest_cache *cache, *entry_cache;
+	unsigned int cur_added = INT_MAX;
+	int ret;
 
 	cache = digest_cache_create(file_user, dir_path, dir_cache->path_str,
 				    dir_entry->name, dir_cache->seq_num);
@@ -177,6 +200,17 @@ digest_cache_dir_entry_create(struct file *file_user,
 		return entry_cache;
 	}
 
+	ret = digest_cache_dir_htable_add(dir_cache, cache);
+
+	spin_lock(&dir_cache->lock);
+	if (!ret)
+		/* Pairs with atomic_read_acquire() in dir lookup digest. */
+		cur_added =
+		  atomic_inc_return_release(&dir_cache->dir_entries_added);
+
+	dir_entry->cur_entries_added = cur_added;
+	spin_unlock(&dir_cache->lock);
+
 	return cache;
 }
 
@@ -192,10 +226,16 @@ digest_cache_dir_entry_create(struct file *file_user,
  * (to get the path structure for looking up the directory entries) and checks
  * that the one passed to this function and the one obtained are the same.
  *
- * Then, it iterates over the linked list created by
- * digest_cache_dir_add_entries(), obtains the digest cache of the
- * others with digest_cache_dir_entry_create() if necessary, and searches the
- * digest in them.
+ * Then, this function calls digest_cache_dir_htable_lookup() to find the
+ * directory entry digest cache from the digest, by using the directory digest
+ * cache hash table first.
+ *
+ * If the digest is not found, and not all directory entries digest caches were
+ * in the directory hash table before the lookup, it iterates over the linked
+ * list created by digest_cache_dir_add_entries(), skips the directory entries
+ * whose number of added directory entries is lower or equal than the value read
+ * before the directory lookup, and searches the digest in the remaining
+ * directory entries digest caches.
  *
  * Return: A digest cache pointer if the digest is found, NULL if not, the
  *         -EAGAIN error pointer if the dir digest cache changed since get.
@@ -207,6 +247,7 @@ digest_cache_dir_lookup_digest(struct file *file_user,
 			       enum digest_cache_types type)
 {
 	struct digest_cache *dir_cache, *cache, *found = NULL;
+	unsigned int cur_added, cur_entries_added;
 	struct digest_cache_dir_entry *dir_entry;
 	struct path dir_path;
 	int ret;
@@ -237,8 +278,22 @@ digest_cache_dir_lookup_digest(struct file *file_user,
 		return found;
 	}
 
+	/* Pairs with atomic_inc_return_release() in dir entry create. */
+	cur_added = atomic_read_acquire(&digest_cache->dir_entries_added);
+
+	found = digest_cache_dir_htable_lookup(file_user, digest_cache, digest,
+					       algo, type);
+	if (found || cur_added == digest_cache->dir_num_entries)
+		goto out;
+
 	list_for_each_entry(dir_entry, &digest_cache->dir_entries, list) {
 		spin_lock(&dir_cache->lock);
+		cur_entries_added = dir_entry->cur_entries_added;
+		if (cur_entries_added && cur_entries_added <= cur_added) {
+			spin_unlock(&dir_cache->lock);
+			continue;
+		}
+
 		cache = dir_entry->digest_cache;
 		spin_unlock(&dir_cache->lock);
 
@@ -256,7 +311,7 @@ digest_cache_dir_lookup_digest(struct file *file_user,
 		if (found)
 			break;
 	}
-
+out:
 	digest_cache_put(dir_cache);
 	path_put(&dir_path);
 	return found;
@@ -280,4 +335,6 @@ void digest_cache_dir_free(struct digest_cache *digest_cache)
 		list_del(&p->list);
 		kfree(p);
 	}
+
+	digest_cache_dir_htable_free(digest_cache);
 }

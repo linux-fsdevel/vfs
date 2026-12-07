@@ -23,6 +23,19 @@
 #define IS_DIR			3 /* Digest cache created from dir. */
 
 /**
+ * struct digest_cache_entry_dir - Entry of a directory digest cache hash table
+ * @hnext: Pointer to the next element in the collision list
+ * @cache: File digest cache containing the digest
+ *
+ * This structure represents an entry of a directory digest cache hash table,
+ * storing the file digest cache containing the digest used as index.
+ */
+struct digest_cache_entry_dir {
+	struct hlist_node hnext;
+	struct digest_cache *cache;
+};
+
+/**
  * struct digest_cache_readdir_cb - Structure to store information for dir iter
  * @ctx: Context structure
  * @digest_cache: Directory digest cache
@@ -41,6 +54,7 @@ struct digest_cache_readdir_cb {
  * struct digest_cache_dir_entry - Directory entry
  * @list: Linked list of directory entries
  * @digest_cache: Digest cache associated to the directory entry
+ * @cur_entries_added: Current num of dir entry caches added to dir hash table
  * @seq_num: Sequence number of the directory entry from file name
  * @name: File name of the directory entry
  *
@@ -50,6 +64,7 @@ struct digest_cache_readdir_cb {
 struct digest_cache_dir_entry {
 	struct list_head list;
 	struct digest_cache *digest_cache;
+	unsigned int cur_entries_added;
 	unsigned int seq_num;
 	char name[];
 };
@@ -126,6 +141,9 @@ struct digest_cache_htable {
  * @rcu: RCU head for freeing the digest cache after the grace period
  * @htables: Hash tables (one per algorithm and digest type)
  * @dir_entries: List of files in a directory and the digest cache
+ * @dir_slots: Directory digest cache hash table
+ * @dir_num_entries: Num of dir entries
+ * @dir_entries_added: Num of dir entries whose digests were added to dir htable
  * @ref_count: Number of references to the digest cache
  * @path_str: Path of the digest list the digest cache was created from
  * @serial: Serial number
@@ -140,6 +158,9 @@ struct digest_cache {
 	struct rcu_head rcu;
 	struct list_head htables;
 	struct list_head dir_entries;
+	struct hlist_head *dir_slots;
+	unsigned int dir_num_entries;
+	atomic_t dir_entries_added;
 	refcount_t ref_count;
 	char *path_str;
 	u64 serial;
@@ -275,6 +296,15 @@ int __init digest_cache_sysfs_init(void);
 
 /* htable.c */
 void digest_cache_htable_free(struct digest_cache *digest_cache);
+int digest_cache_dir_htable_init(struct digest_cache *dir_cache);
+int digest_cache_dir_htable_add(struct digest_cache *dir_cache,
+				struct digest_cache *file_cache);
+struct digest_cache *
+digest_cache_dir_htable_lookup(struct file *file_user,
+			       struct digest_cache *dir_cache, const u8 *digest,
+			       enum hash_algo algo,
+			       enum digest_cache_types type);
+void digest_cache_dir_htable_free(struct digest_cache *dir_cache);
 
 /* parsers.c */
 int digest_cache_parse_digest_list(struct digest_cache *digest_cache,

@@ -50,3 +50,20 @@ config DIGEST_CACHE_TLV_PARSER
 
 	  The format is flexible enough to introduce more fields without
 	  changing the TLV parser itself.
+
+config DIGEST_CACHE_DIR_SLOTS
+	int "Number of hash table slots in a directory digest cache"
+	range 1 65536
+	default 16384
+	help
+	  Specify the number of hash table slots in the directory digest cache
+	  hash table. This hash table indexes the directory entries digest
+	  caches by the digests they hold.
+
+	  Values above 65536 are not in range, since the number of possible
+	  slots derives from the first two bytes of the digest (set in
+	  HASH_KEY_BYTES).
+
+	  The default of 16384 gives about 4 candidate digest caches per slot
+	  with 65536 digests across the directory entries. Larger values trade
+	  memory (8 bytes per slot) for shorter lookups.

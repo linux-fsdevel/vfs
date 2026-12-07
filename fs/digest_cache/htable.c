@@ -382,3 +382,129 @@ void digest_cache_htable_free(struct digest_cache *digest_cache)
 		kfree(h);
 	}
 }
+
+/**
+ * digest_cache_dir_htable_init - Initialize the dir digest cache hash table
+ * @dir_cache: Directory digest cache
+ *
+ * This function initializes the directory digest cache hash table from the
+ * pre-defined number of slots.
+ *
+ * Return: Zero on success, -ENOMEM on failure.
+ */
+int digest_cache_dir_htable_init(struct digest_cache *dir_cache)
+{
+	dir_cache->dir_slots = kvcalloc(CONFIG_DIGEST_CACHE_DIR_SLOTS,
+					sizeof(*dir_cache->dir_slots),
+					GFP_KERNEL);
+	if (!dir_cache->dir_slots)
+		return -ENOMEM;
+
+	return 0;
+}
+
+/**
+ * digest_cache_dir_htable_add - Add dir entry digest caches to dir htable
+ * @dir_cache: Directory digest cache
+ * @file_cache: Directory entry digest cache
+ *
+ * This function adds the directory entries digest cache keyed by their digests
+ * in the directory digest cache hash table.
+ *
+ * It takes the digest cache spinlock to protect against concurrent hash table
+ * additions.
+ *
+ * Return: Zero on success, -ENOMEM on failure.
+ */
+int digest_cache_dir_htable_add(struct digest_cache *dir_cache,
+				struct digest_cache *file_cache)
+{
+	struct digest_cache_entry_dir *entry_dir;
+	struct digest_cache_entry *entry;
+	struct digest_cache_htable *h;
+	unsigned int key;
+	u32 i;
+
+	list_for_each_entry(h, &file_cache->htables, next) {
+		for (i = 0; i < h->num_slots; i++) {
+			hlist_for_each_entry(entry, &h->slots[i], hnext) {
+				entry_dir = kmalloc_obj(*entry_dir, GFP_KERNEL);
+				if (!entry_dir)
+					return -ENOMEM;
+
+				entry_dir->cache = file_cache;
+
+				key = digest_cache_hash_key(entry->digest,
+						CONFIG_DIGEST_CACHE_DIR_SLOTS);
+				spin_lock(&dir_cache->lock);
+				hlist_add_head_rcu(&entry_dir->hnext,
+						   &dir_cache->dir_slots[key]);
+				spin_unlock(&dir_cache->lock);
+			}
+		}
+	}
+
+	return 0;
+}
+
+/**
+ * digest_cache_dir_htable_lookup - Lookup digest by dir digest cache hash table
+ * @file_user: File descriptor of the file whose digest is looked up
+ * @dir_cache: Dir digest cache
+ * @digest: Digest to search
+ * @algo: Algorithm of the digest to search
+ * @type: Digest type
+ *
+ * This function retrieves under RCU read lock the directory entries digest
+ * caches indexed by the passed digests, and then searches the digests in them.
+ *
+ * Return: A file digest cache if the digest is found, NULL if not.
+ */
+struct digest_cache *
+digest_cache_dir_htable_lookup(struct file *file_user,
+			       struct digest_cache *dir_cache, const u8 *digest,
+			       enum hash_algo algo,
+			       enum digest_cache_types type)
+{
+	struct digest_cache_entry_dir *entry_dir;
+	struct digest_cache *found = NULL;
+	unsigned int key;
+
+	key = digest_cache_hash_key(digest, CONFIG_DIGEST_CACHE_DIR_SLOTS);
+
+	rcu_read_lock();
+	hlist_for_each_entry_rcu(entry_dir, &dir_cache->dir_slots[key], hnext) {
+		found = digest_cache_htable_lookup(file_user, entry_dir->cache,
+						   digest, algo, type);
+		if (found)
+			break;
+	}
+	rcu_read_unlock();
+	return found;
+}
+
+/**
+ * digest_cache_dir_htable_free - Free the directory digest cache hash table
+ * @dir_cache: Dir digest cache
+ *
+ * Free the directory digest cache hash table and the slots.
+ */
+void digest_cache_dir_htable_free(struct digest_cache *dir_cache)
+{
+	struct digest_cache_entry_dir *entry_dir;
+	struct hlist_node *q;
+	unsigned int i;
+
+	if (!dir_cache->dir_slots)
+		return;
+
+	for (i = 0; i < CONFIG_DIGEST_CACHE_DIR_SLOTS; i++) {
+		hlist_for_each_entry_safe(entry_dir, q,
+					  &dir_cache->dir_slots[i], hnext) {
+			hlist_del(&entry_dir->hnext);
+			kfree(entry_dir);
+		}
+	}
+
+	kvfree(dir_cache->dir_slots);
+}
