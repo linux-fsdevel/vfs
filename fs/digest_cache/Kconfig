@@ -2,6 +2,7 @@
 config INTEGRITY_DIGEST_CACHE
 	bool "Integrity Digest Cache"
 	select FSNOTIFY
+	select MODULE_DECOMPRESS if MODULE_COMPRESS
 	help
 	  This option enables a new component able to maintain a per inode cache
 	  of reference digests extracted from digest list files. It allows its
@@ -10,7 +11,11 @@ config INTEGRITY_DIGEST_CACHE
 
 	  Digests can be extracted from supported data formats (e.g. a
 	  TLV-based format). Support for more formats can be added through
-	  third-party kernel modules.
+	  third-party kernel modules, named <format>.ko and installed in
+	  /lib/modules/<kernel ver>/kernel/fs/digest_cache/parsers, either
+	  compressed with the configured algorithm, or uncompressed
+	  (e.g. make M=<dir> INSTALL_MOD_DIR=kernel/fs/digest_cache/parsers
+	  modules_install).
 
 config DIGEST_CACHE_DEFAULT_PATH
 	string "Default path of the digest lists"

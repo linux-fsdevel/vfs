@@ -4,4 +4,4 @@
 
 obj-$(CONFIG_INTEGRITY_DIGEST_CACHE) += digest_cache.o
 
-digest_cache-y := main.o new.o sysfs.o htable.o
+digest_cache-y := main.o new.o sysfs.o htable.o parsers.o

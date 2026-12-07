@@ -13,6 +13,8 @@
 #include <linux/fs.h>
 #include <crypto/hash_info.h>
 
+#define PARSER_MAX_NAME_LENGTH 64
+
 struct digest_cache;
 
 /**
@@ -27,6 +29,33 @@ enum digest_cache_types {
 	DIGEST_CACHE_TYPE_CONTENT,
 	DIGEST_CACHE_TYPE_FSVERITY,
 	DIGEST_CACHE_TYPE__LAST
+};
+
+/**
+ * typedef parser_func - Function to parse digest lists
+ * @digest_cache: Digest cache digests are added to
+ * @data: Digest list data
+ * @data_len: Length of @data
+ *
+ * Define a function type to parse digest lists.
+ */
+typedef int (*parser_func)(struct digest_cache *digest_cache, const u8 *data,
+			   size_t data_len);
+
+/**
+ * struct digest_list_parser - Structure to parse digest lists
+ * @list: Linked list
+ * @owner: Kernel module owning the parser
+ * @name: Parser name (must match the format in the digest list file name)
+ * @func: Function pointer for parsing
+ *
+ * This structure stores a function pointer to parse a digest list.
+ */
+struct digest_list_parser {
+	struct list_head list;
+	struct module *owner;
+	const char *name;
+	parser_func func;
 };
 
 #ifdef CONFIG_INTEGRITY_DIGEST_CACHE
@@ -56,6 +85,8 @@ digest_cache_htable_lookup(struct file *file_user,
 			   struct digest_cache *digest_cache,
 			   const u8 *digest, enum hash_algo algo,
 			   enum digest_cache_types type);
+int digest_cache_register_parser(struct digest_list_parser *parser);
+void digest_cache_unregister_parser(struct digest_list_parser *parser);
 
 #else
 
@@ -111,6 +142,17 @@ digest_cache_htable_lookup(struct file *file_user,
 			   enum hash_algo algo, enum digest_cache_types type)
 {
 	return NULL;
+}
+
+static inline int
+digest_cache_register_parser(struct digest_list_parser *parser)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline void
+digest_cache_unregister_parser(struct digest_list_parser *parser)
+{
 }
 
 #endif /* CONFIG_INTEGRITY_DIGEST_CACHE */
