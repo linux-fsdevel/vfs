@@ -11,3 +11,11 @@ config INTEGRITY_DIGEST_CACHE
 	  Digests can be extracted from supported data formats (e.g. a
 	  TLV-based format). Support for more formats can be added through
 	  third-party kernel modules.
+
+config DIGEST_CACHE_DEFAULT_PATH
+	string "Default path of the digest lists"
+	depends on INTEGRITY_DIGEST_CACHE
+	default "/etc/digest_lists"
+	help
+	  Default path where the Integrity Digest Cache expects to find digest
+	  lists.

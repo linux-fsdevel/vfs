@@ -17,12 +17,18 @@ struct digest_cache;
 
 #ifdef CONFIG_INTEGRITY_DIGEST_CACHE
 /* Debug API */
+struct digest_cache *digest_cache_get(struct file *file_user);
 void digest_cache_put(struct digest_cache *digest_cache);
 
 /* Client API */
 bool digest_cache_managed_file(struct file *file);
 
 #else
+
+static inline struct digest_cache *digest_cache_get(struct file *file_user)
+{
+	return NULL;
+}
 
 static inline void digest_cache_put(struct digest_cache *digest_cache)
 {

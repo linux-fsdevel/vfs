@@ -12,12 +12,19 @@
 #include <linux/init_task.h>
 #include <linux/module.h>
 #include <linux/cred.h>
+#include <linux/namei.h>
 #include "internal.h"
+
+static atomic64_t digest_cache_next_serial;
+static DEFINE_XARRAY(digest_cache_serials);
 
 struct fsnotify_group *digest_cache_group __ro_after_init;
 static struct kmem_cache *digest_cache_mark_cachep __ro_after_init;
 
 struct cred *digest_cache_cred __ro_after_init;
+char *digest_cache_def_path_str = CONFIG_DIGEST_CACHE_DEFAULT_PATH;
+atomic64_t digest_cache_seq_num;
+DECLARE_RWSEM(digest_cache_change_sem);
 
 /**
  * digest_cache_get_mark - Get/set digest cache mark
@@ -94,14 +101,324 @@ EXPORT_SYMBOL_GPL(digest_cache_managed_file);
  * digest_cache_free - Free all memory occupied by the digest cache
  * @digest_cache: Digest cache
  *
- * This function frees the memory occupied by the digest cache.
+ * This function unindexes the digest cache from its serial, and frees the
+ * memory occupied by the digest cache.
  */
 static void digest_cache_free(struct digest_cache *digest_cache)
 {
+	xa_cmpxchg(&digest_cache_serials, (unsigned long)digest_cache->serial,
+		   digest_cache, NULL, 0);
+
 	pr_debug("Freed digest cache %s:%llu\n", digest_cache->path_str,
 		 digest_cache->serial);
 	kfree(digest_cache->path_str);
 	kfree_rcu(digest_cache, rcu);
+}
+
+/**
+ * digest_cache_alloc_init - Allocate and initialize a new digest cache
+ * @path_str: Path string of the digest list
+ * @filename: Digest list file name (can be NULL)
+ * @seq_num: Current sequence number
+ *
+ * This function allocates and initializes a new digest cache.
+ *
+ * Return: A new digest cache on success, NULL on error.
+ */
+static struct digest_cache *digest_cache_alloc_init(const char *path_str,
+						    const char *filename,
+						    u64 seq_num)
+{
+	struct digest_cache *digest_cache;
+	int ret;
+
+	digest_cache = kzalloc_obj(*digest_cache);
+	if (!digest_cache)
+		return NULL;
+
+	digest_cache->path_str = kasprintf(GFP_KERNEL, "%s%s%s", path_str,
+					   (filename) ? "/" : "",
+					   (filename) ? filename : "");
+	if (!digest_cache->path_str) {
+		kfree(digest_cache);
+		return NULL;
+	}
+
+	refcount_set(&digest_cache->ref_count, 1);
+	digest_cache->serial = atomic64_inc_return(&digest_cache_next_serial);
+	digest_cache->seq_num = seq_num;
+
+	ret = xa_insert(&digest_cache_serials,
+			(unsigned long)digest_cache->serial, digest_cache,
+			GFP_KERNEL);
+	if (ret < 0) {
+		pr_debug("Cannot add the digest cache to the serials xarray\n");
+		digest_cache_free(digest_cache);
+		return NULL;
+	}
+
+	pr_debug("New digest cache %s:%llu (ref count: %d)\n",
+		 digest_cache->path_str, digest_cache->serial,
+		 refcount_read(&digest_cache->ref_count));
+
+	return digest_cache;
+}
+
+/**
+ * digest_cache_get_path - Retrieve the digest list path
+ * @file_user: File descriptor of the inode the digest cache will be used for
+ * @base_path: Path structure of the base digest list path
+ * @base_path_str: Path string of the base digest list path
+ * @filename: Digest list file name (can be NULL)
+ * @digest_list_path: Path structure of the looked up digest list (updated)
+ *
+ * Retrieve the digest list path from the base path and the digest list
+ * filename. Reject requests for files which are the same as the ones the digest
+ * cache was requested for, for file names which are not a single path component
+ * of the default directory, or for nested directories.
+ *
+ * Return: Zero on success, a negative value otherwise.
+ */
+static int digest_cache_get_path(struct file *file_user,
+				 struct path *base_path,
+				 const char *base_path_str,
+				 const char *filename,
+				 struct path *digest_list_path)
+{
+	struct inode *inode = d_backing_inode(base_path->dentry);
+	struct dentry *dentry;
+
+	if (S_ISDIR(inode->i_mode) && filename) {
+		/* We want to lookup exactly a child of the directory. */
+		dentry = lookup_one_positive_unlocked(mnt_idmap(base_path->mnt),
+						      &QSTR(filename),
+						      base_path->dentry);
+		if (IS_ERR(dentry)) {
+			pr_debug("Cannot find digest list %s/%s\n",
+				 base_path_str, filename);
+			return PTR_ERR(dentry);
+		}
+
+		digest_list_path->dentry = dentry;
+		digest_list_path->mnt = mntget(base_path->mnt);
+		inode = d_backing_inode(dentry);
+
+		if (!S_ISREG(inode->i_mode)) {
+			pr_debug("%s/%s is not a regular file (no support for nested directories)\n",
+				 base_path_str, filename);
+			goto err_put;
+		}
+	} else {
+		digest_list_path->dentry = base_path->dentry;
+		digest_list_path->mnt = base_path->mnt;
+		path_get(digest_list_path);
+	}
+
+	if (file_inode(file_user) == inode) {
+		pr_debug("Cannot request a digest cache for %pd and create the digest cache from it\n",
+			 file_dentry(file_user));
+		goto err_put;
+	}
+
+	return 0;
+err_put:
+	path_put(digest_list_path);
+	digest_list_path->dentry = NULL;
+	digest_list_path->mnt = NULL;
+	return -EINVAL;
+}
+
+/**
+ * digest_cache_begin_query - Determine if a digest query may begin
+ * @file_user: File descriptor of the inode the digest cache will be used for
+ *
+ * Allow a query to begin if the request inode is not a digest list inode
+ * (identified by checking if it has a digest cache attached to it). Increment
+ * the number of in-flight digest lookup requests if the query is allowed.
+ *
+ * Paired with digest_cache_end_query() and the num_requests check in
+ * digest_cache_create(), it ensures that the request inode and digest list
+ * inode roles are mutually exclusive and prevents ABBA deadlock scenarios
+ * between them if the query is performed under an external lock.
+ *
+ * Return: The digest cache mark of the request inode if the query is allowed,
+ *	   NULL otherwise.
+ */
+static struct digest_cache_mark *
+digest_cache_begin_query(struct file *file_user)
+{
+	struct digest_cache_mark *dig_mark_user;
+	bool query_allowed;
+
+	dig_mark_user = digest_cache_get_mark(file_inode(file_user), true);
+	if (unlikely(!dig_mark_user))
+		return NULL;
+
+	mutex_lock(&dig_mark_user->dig_mutex);
+	query_allowed = !dig_mark_user->dig_owner;
+	if (query_allowed)
+		dig_mark_user->num_requests++;
+	mutex_unlock(&dig_mark_user->dig_mutex);
+
+	if (!query_allowed) {
+		digest_cache_put_mark(dig_mark_user);
+		return NULL;
+	}
+
+	return dig_mark_user;
+}
+
+/**
+ * digest_cache_end_query - Mark the query end
+ * @dig_mark_user: Digest cache mark of the request inode
+ *
+ * Decrement the number of in-flight digest lookup requests and release the
+ * digest cache mark if passed.
+ */
+static void digest_cache_end_query(struct digest_cache_mark *dig_mark_user)
+{
+	if (!dig_mark_user)
+		return;
+
+	mutex_lock(&dig_mark_user->dig_mutex);
+	dig_mark_user->num_requests--;
+	mutex_unlock(&dig_mark_user->dig_mutex);
+	digest_cache_put_mark(dig_mark_user);
+}
+
+/**
+ * digest_cache_create - Create a digest cache
+ * @file_user: File descriptor of the inode the digest cache will be used for
+ * @base_path: Path structure of the base path
+ * @base_path_str: Path string of the base path
+ * @filename: Digest list file name (can be NULL)
+ * @seq_num: Current sequence number
+ *
+ * This function first calls digest_cache_get_path() to get the inode the
+ * digest cache will be created or retrieved from (if it already exists).
+ *
+ * Then, it calls digest_cache_begin/end_query() to increment/decrement the
+ * number of in-flight digest lookup requests in the request inode for the time
+ * of the digest cache creation and initialization, if the request inode does
+ * not have a digest cache attached to it (is not a digest list inode). This
+ * prevents an ABBA deadlock between the request inode and the digest list inode
+ * if the digest lookup is done under an external lock.
+ *
+ * It also checks the number of in-flight digest lookup requests in the digest
+ * cache mark of the digest list inode, and refuses to continue if it is greater
+ * than zero. If either the request inode or the digest list inode check fails,
+ * this function returns NULL.
+ *
+ * If the previous checks succeeded and dig_owner is NULL in the inode mark,
+ * this function creates a new digest cache with reference count set to 1, sets
+ * it to dig_owner (consumes the reference) and consequently increments again
+ * the digest cache reference count for the reference returned to the caller.
+ *
+ * Otherwise, it simply increments the reference count of the existing
+ * dig_owner for the reference returned to the caller.
+ *
+ * This function locks/unlocks dig_mutex to protect against concurrent requests
+ * to obtain a digest cache from the same inode.
+ *
+ * Return: A digest cache on success, NULL on error.
+ */
+struct digest_cache *digest_cache_create(struct file *file_user,
+					 struct path *base_path,
+					 const char *base_path_str,
+					 const char *filename, u64 seq_num)
+{
+	struct digest_cache *digest_cache = NULL, *new_cache;
+	struct digest_cache_mark *dig_mark_user = NULL, *dig_mark;
+	struct path digest_list_path;
+	struct inode *inode;
+	int ret;
+
+	ret = digest_cache_get_path(file_user, base_path, base_path_str,
+				    filename, &digest_list_path);
+	if (ret < 0)
+		return NULL;
+
+	inode = d_backing_inode(digest_list_path.dentry);
+
+	dig_mark = digest_cache_get_mark(inode, true);
+	if (unlikely(!dig_mark))
+		goto out;
+
+	dig_mark_user = digest_cache_begin_query(file_user);
+	if (!dig_mark_user)
+		goto out_mark;
+
+	/* Serialize check and assignment of dig_owner. */
+	mutex_lock(&dig_mark->dig_mutex);
+	if (dig_mark->num_requests)
+		goto out_unlock;
+
+	if (!dig_mark->dig_owner) {
+		/* Ref. count is already 1 for dig_owner. */
+		new_cache = digest_cache_alloc_init(base_path_str, filename,
+						    seq_num);
+		if (!new_cache)
+			goto out_unlock;
+
+		/* For quick check of the pointer, without taking dig_mutex. */
+		WRITE_ONCE(dig_mark->dig_owner, new_cache);
+	}
+
+	/* Increment ref. count for reference returned to the caller. */
+	digest_cache = digest_cache_ref(dig_mark->dig_owner);
+out_unlock:
+	mutex_unlock(&dig_mark->dig_mutex);
+out_mark:
+	digest_cache_put_mark(dig_mark);
+out:
+	digest_cache_end_query(dig_mark_user);
+	path_put(&digest_list_path);
+	return digest_cache;
+}
+
+/**
+ * digest_cache_get - Retrieve digest list file name and request digest cache
+ * @file_user: File descriptor of the inode the digest cache will be used for
+ *
+ * Call digest_cache_new() to obtain a digest cache for regular files, if the
+ * file descriptor was not opened by the Integrity Digest Cache, to avoid
+ * nesting calls.
+ *
+ * Return: A digest cache on success, NULL on error.
+ */
+struct digest_cache *digest_cache_get(struct file *file_user)
+{
+	if (!S_ISREG(file_inode(file_user)->i_mode) ||
+	    digest_cache_managed_file(file_user))
+		return NULL;
+
+	return digest_cache_new(file_user);
+}
+EXPORT_SYMBOL_GPL(digest_cache_get);
+
+/**
+ * digest_cache_get_from_serial - Retrieve digest cache from serial
+ * @serial: Digest cache serial
+ *
+ * Obtain a digest_cache structure from its serial with the reference count
+ * incremented under the RCU read lock.
+ *
+ * Return: A digest cache on success, NULL on error.
+ */
+struct digest_cache *digest_cache_get_from_serial(u64 serial)
+{
+	struct digest_cache *digest_cache;
+
+	rcu_read_lock();
+	digest_cache = xa_load(&digest_cache_serials, (unsigned long)serial);
+	/* Truncated index on 32-bit, or cache being freed. */
+	if (digest_cache &&
+	    (digest_cache->serial != serial ||
+	     !digest_cache_ref_not_zero(digest_cache)))
+		digest_cache = NULL;
+	rcu_read_unlock();
+
+	return digest_cache;
 }
 
 /**

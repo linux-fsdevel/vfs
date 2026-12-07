@@ -36,6 +36,7 @@ struct digest_cache {
  * @mark: Filesystem mark
  * @dig_owner: Digest cache created from this inode
  * @dig_mutex: Protects the other fields except for @mark
+ * @num_requests: Number of in-flight digest lookup requests (num tasks limit)
  *
  * This structure contains a reference to the created digest cache, protected
  * by a mutex.
@@ -44,10 +45,14 @@ struct digest_cache_mark {
 	struct fsnotify_mark mark;
 	struct digest_cache *dig_owner;
 	struct mutex dig_mutex;
+	unsigned int num_requests;
 };
 
 extern struct fsnotify_group *digest_cache_group;
 extern struct cred *digest_cache_cred;
+extern char *digest_cache_def_path_str;
+extern atomic64_t digest_cache_seq_num;
+extern struct rw_semaphore digest_cache_change_sem;
 
 /**
  * digest_cache_mark_inode - Get digest cache mark from inode
@@ -137,5 +142,13 @@ _digest_cache_unref(struct digest_cache *digest_cache, const char *caller,
 /* main.c */
 struct digest_cache_mark *digest_cache_get_mark(struct inode *inode,
 						bool alloc);
+struct digest_cache *digest_cache_create(struct file *file_user,
+					 struct path *base_path,
+					 const char *base_path_str,
+					 const char *filename, u64 seq_num);
+struct digest_cache *digest_cache_get_from_serial(u64 serial);
+
+/* new.c */
+struct digest_cache *digest_cache_new(struct file *file_user);
 
 #endif /* _DIGEST_CACHE_INTERNAL_H */

@@ -54,6 +54,12 @@ struct xattr_args {
 #define XATTR_USER_PREFIX "user."
 #define XATTR_USER_PREFIX_LEN (sizeof(XATTR_USER_PREFIX) - 1)
 
+/* Integrity digest cache */
+#define XATTR_DIG_CACHE_PREFIX XATTR_TRUSTED_PREFIX "digest_cache."
+
+#define XATTR_DIGEST_LIST_SUFFIX "list"
+#define XATTR_NAME_DIGEST_LIST XATTR_DIG_CACHE_PREFIX XATTR_DIGEST_LIST_SUFFIX
+
 /* Security namespace */
 #define XATTR_EVM_SUFFIX "evm"
 #define XATTR_NAME_EVM XATTR_SECURITY_PREFIX XATTR_EVM_SUFFIX
