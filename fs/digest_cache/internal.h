@@ -22,6 +22,10 @@
 #define INVALID_CLEAR		2 /* Digest cache invalid (clear dig_owner). */
 #define IS_DIR			3 /* Digest cache created from dir. */
 
+/* Digest cache inode metadata bits in flags. */
+#define DIG_PREFETCH_CHECKED	0 /* Checked if prefetching enabled. */
+#define DIG_PREFETCH_ENABLED	1 /* Prefetching enabled. */
+
 /**
  * struct digest_cache_entry_dir - Entry of a directory digest cache hash table
  * @hnext: Pointer to the next element in the collision list
@@ -176,15 +180,17 @@ struct digest_cache {
  * @dig_owner: Digest cache created from this inode
  * @dig_mutex: Protects the other fields except for @mark
  * @num_requests: Number of in-flight digest lookup requests (num tasks limit)
+ * @flags: Inode-specific flags
  *
  * This structure contains a reference to the created digest cache, protected
- * by a mutex.
+ * by a mutex. It also contains inode-specific flags.
  */
 struct digest_cache_mark {
 	struct fsnotify_mark mark;
 	struct digest_cache *dig_owner;
 	struct mutex dig_mutex;
 	unsigned int num_requests;
+	u32 flags;
 };
 
 extern struct fsnotify_group *digest_cache_group;
@@ -289,6 +295,10 @@ struct digest_cache *digest_cache_create(struct file *file_user,
 struct digest_cache *digest_cache_get_from_serial(u64 serial);
 
 /* new.c */
+bool digest_cache_prefetch_is_enabled(struct path *digest_list_path,
+				      const char *path_str);
+void digest_cache_prefetch_disable(struct path *digest_list_path,
+				   const char *path_str);
 struct digest_cache *digest_cache_new(struct file *file_user);
 
 /* sysfs.c */
@@ -329,6 +339,10 @@ digest_cache_dir_lookup_digest(struct file *file_user,
 			       struct digest_cache *digest_cache,
 			       const u8 *digest, enum hash_algo algo,
 			       enum digest_cache_types type);
+struct digest_cache *
+digest_cache_dir_lookup_filename(struct file *file_user, struct path *dir_path,
+				 const char *path_str, const char *filename,
+				 u64 seq_num);
 void digest_cache_dir_free(struct digest_cache *digest_cache);
 
 #endif /* _DIGEST_CACHE_INTERNAL_H */

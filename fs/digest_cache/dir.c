@@ -318,6 +318,82 @@ out:
 }
 
 /**
+ * digest_cache_dir_lookup_filename - Lookup a file name
+ * @file_user: File descriptor of the inode the digest cache will be used for
+ * @dir_path: Path structure of the digest list directory
+ * @path_str: Path string of the digest list directory
+ * @filename: File name of the digest list to search
+ * @seq_num: Digest cache sequence number
+ *
+ * This function iterates over the linked list created by
+ * digest_cache_dir_add_entries() and searches for a directory entry with name
+ * matching the passed file name.
+ *
+ * If no digest cache was pinned for the current directory entry (checked under
+ * the directory digest cache spinlock), it calls
+ * digest_cache_dir_entry_create() to create and pin the digest cache, and add
+ * its digests to the directory digest cache hash table.
+ *
+ * If the name matches, this function takes a new reference of the directory
+ * entry digest cache (if exists) and returns it to the caller.
+ *
+ * After the digests of all directory entries digest cache are added to the
+ * directory digest cache hash table, this function calls
+ * digest_cache_prefetch_disable() to disable prefetching.
+ *
+ * Return: A digest cache reference if the file name is found, NULL if not.
+ */
+struct digest_cache *
+digest_cache_dir_lookup_filename(struct file *file_user, struct path *dir_path,
+				 const char *path_str, const char *filename,
+				 u64 seq_num)
+{
+	struct digest_cache *dir_cache, *cache, *found = NULL;
+	struct digest_cache_dir_entry *dir_entry;
+	bool filename_found;
+
+	/* Always lookup on the current dir digest cache, even if it changed. */
+	dir_cache = digest_cache_create(file_user, dir_path, path_str, NULL,
+					seq_num);
+	if (!dir_cache) {
+		pr_debug("Cannot create dir digest cache for %s\n", path_str);
+		return NULL;
+	}
+
+	list_for_each_entry(dir_entry, &dir_cache->dir_entries, list) {
+		filename_found = !strcmp(dir_entry->name, filename);
+
+		spin_lock(&dir_cache->lock);
+		cache = dir_entry->digest_cache;
+		spin_unlock(&dir_cache->lock);
+
+		if (!cache)
+			cache = digest_cache_dir_entry_create(file_user,
+							      dir_cache,
+							      dir_path,
+							      dir_entry);
+
+		if (filename_found) {
+			if (cache)
+				found = digest_cache_ref(cache);
+			break;
+		}
+	}
+
+	/*
+	 * All entries pinned and indexed: nothing left to prefetch.
+	 * No acquire needed: nothing here depends on the data published
+	 * before the _release() in dir entry create.
+	 */
+	if (atomic_read(&dir_cache->dir_entries_added) ==
+	    dir_cache->dir_num_entries)
+		digest_cache_prefetch_disable(dir_path, path_str);
+
+	digest_cache_put(dir_cache);
+	return found;
+}
+
+/**
  * digest_cache_dir_free - Free the stored file list and put digest caches
  * @digest_cache: Dir digest cache
  *
