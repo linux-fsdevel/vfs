@@ -158,4 +158,7 @@ struct digest_cache *digest_cache_get_from_serial(u64 serial);
 /* new.c */
 struct digest_cache *digest_cache_new(struct file *file_user);
 
+/* sysfs.c */
+int __init digest_cache_sysfs_init(void);
+
 #endif /* _DIGEST_CACHE_INTERNAL_H */

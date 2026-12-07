@@ -22,7 +22,7 @@ struct fsnotify_group *digest_cache_group __ro_after_init;
 static struct kmem_cache *digest_cache_mark_cachep __ro_after_init;
 
 struct cred *digest_cache_cred __ro_after_init;
-char *digest_cache_def_path_str = CONFIG_DIGEST_CACHE_DEFAULT_PATH;
+char *digest_cache_def_path_str;
 atomic64_t digest_cache_seq_num;
 DECLARE_RWSEM(digest_cache_change_sem);
 
@@ -592,8 +592,25 @@ static int __init digest_cache_do_init(void)
 		goto out_group;
 	}
 
+	digest_cache_def_path_str = kstrdup(CONFIG_DIGEST_CACHE_DEFAULT_PATH,
+					    GFP_KERNEL);
+	if (!digest_cache_def_path_str) {
+		ret = -ENOMEM;
+		goto out_cred;
+	}
+
+	ret = digest_cache_sysfs_init();
+	if (ret < 0)
+		goto out_path;
+
 	digest_cache_group = new_group;
 	return 0;
+out_path:
+	kfree(digest_cache_def_path_str);
+	digest_cache_def_path_str = NULL;
+out_cred:
+	put_cred(digest_cache_cred);
+	digest_cache_cred = NULL;
 out_group:
 	fsnotify_put_group(new_group);
 	return ret;

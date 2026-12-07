@@ -1,0 +1,21 @@
+What:		/sys/kernel/digest_cache/default_path
+Date:		November 2026
+KernelVersion:	7.6
+Contact:	Roberto Sassu <roberto.sassu@huawei.com>
+Description:
+		(RW) Default path where the Integrity Digest Cache looks for
+		digest lists. The initial value is set by the
+		DIGEST_CACHE_DEFAULT_PATH kernel configuration option
+		(/etc/digest_lists by default).
+
+		The path must be absolute and must refer to either a regular
+		file or a directory. If it is a regular file, the digest cache
+		is created from that file. If it is a directory, the digest
+		list is the file in that directory named by the
+		trusted.digest_cache.list extended attribute of the file a
+		digest cache is requested for. If the extended attribute is not
+		set, the digest list is the directory itself.
+
+		A trailing newline is rejected when writing. Writing requires
+		CAP_SYS_ADMIN, and the file is only accessible to root (mode
+		0600).

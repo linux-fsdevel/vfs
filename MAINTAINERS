@@ -10658,6 +10658,7 @@ FS: INTEGRITY DIGEST CACHE
 M:	Roberto Sassu <roberto.sassu@huawei.com>
 L:	linux-fsdevel@vger.kernel.org
 S:	Maintained
+F:	Documentation/ABI/testing/sysfs-kernel-digest_cache
 F:	fs/digest_cache/
 F:	include/linux/digest_cache.h
 
