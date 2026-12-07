@@ -19,8 +19,42 @@
 #define INVALID_CLEAR		2 /* Digest cache invalid (clear dig_owner). */
 
 /**
+ * struct digest_cache_entry - Entry of a digest cache hash table
+ * @hnext: Pointer to the next element in the collision list
+ * @digest: Stored digest
+ *
+ * This structure represents an entry of a digest cache hash table, storing a
+ * digest.
+ */
+struct digest_cache_entry {
+	struct hlist_node hnext;
+	u8 digest[];
+};
+
+/**
+ * struct digest_cache_htable - Hash table
+ * @next: Next hash table in the linked list
+ * @slots: Hash table slots
+ * @num_slots: Number of slots
+ * @num_digests: Number of digests stored in the hash table
+ * @algo: Algorithm of the digests
+ * @type: Digest type
+ *
+ * This structure is a hash table storing digests of file data or metadata.
+ */
+struct digest_cache_htable {
+	struct list_head next;
+	struct hlist_head *slots;
+	u32 num_slots;
+	u64 num_digests;
+	enum hash_algo algo;
+	enum digest_cache_types type;
+};
+
+/**
  * struct digest_cache - Digest cache
  * @rcu: RCU head for freeing the digest cache after the grace period
+ * @htables: Hash tables (one per algorithm and digest type)
  * @ref_count: Number of references to the digest cache
  * @path_str: Path of the digest list the digest cache was created from
  * @serial: Serial number
@@ -31,6 +65,7 @@
  */
 struct digest_cache {
 	struct rcu_head rcu;
+	struct list_head htables;
 	refcount_t ref_count;
 	char *path_str;
 	u64 serial;
@@ -60,6 +95,7 @@ extern struct cred *digest_cache_cred;
 extern char *digest_cache_def_path_str;
 extern atomic64_t digest_cache_seq_num;
 extern struct rw_semaphore digest_cache_change_sem;
+extern const char * const digest_cache_types_str[DIGEST_CACHE_TYPE__LAST];
 
 /**
  * digest_cache_mark_inode - Get digest cache mark from inode
@@ -160,5 +196,8 @@ struct digest_cache *digest_cache_new(struct file *file_user);
 
 /* sysfs.c */
 int __init digest_cache_sysfs_init(void);
+
+/* htable.c */
+void digest_cache_htable_free(struct digest_cache *digest_cache);
 
 #endif /* _DIGEST_CACHE_INTERNAL_H */

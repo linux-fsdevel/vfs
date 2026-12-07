@@ -1,0 +1,365 @@
+// SPDX-License-Identifier: GPL-2.0 OR MIT
+/*
+ * Copyright (C) 2023-2026 Huawei Technologies Duesseldorf GmbH
+ *
+ * Author: Roberto Sassu <roberto.sassu@huawei.com>
+ *
+ * Implement hash table operations for the digest cache.
+ */
+
+#define pr_fmt(fmt) "digest_cache: "fmt
+
+#include "internal.h"
+
+#define HASH_KEY_BYTES 2
+
+const char * const digest_cache_types_str[DIGEST_CACHE_TYPE__LAST] = {
+	[DIGEST_CACHE_TYPE_CONTENT] = "content",
+	[DIGEST_CACHE_TYPE_FSVERITY] = "fsverity",
+};
+
+/**
+ * digest_cache_hash_key - Compute hash key
+ * @digest: Digest
+ * @num_slots: Number of slots in the hash table
+ *
+ * This function computes a hash key based on the first two bytes of the
+ * digest and the number of slots of the hash table. The HASH_KEY_BYTES define
+ * must be updated if this changes.
+ *
+ * Return: Hash key.
+ */
+static unsigned int digest_cache_hash_key(const u8 *digest, u32 num_slots)
+{
+	/* Same as ima_hash_key() but parametrized. */
+	return (digest[0] | (digest[1] << BITS_PER_BYTE)) % num_slots;
+}
+
+/**
+ * lookup_htable - Lookup a hash table
+ * @digest_cache: Digest cache
+ * @algo: Algorithm of the desired hash table
+ * @type: Digest type
+ *
+ * This function searches the hash table for a given algorithm and digest type
+ * in the digest cache.
+ *
+ * Return: A hash table if found, NULL otherwise.
+ */
+static struct digest_cache_htable *
+lookup_htable(struct digest_cache *digest_cache, enum hash_algo algo,
+	      enum digest_cache_types type)
+{
+	struct digest_cache_htable *h;
+
+	list_for_each_entry(h, &digest_cache->htables, next)
+		if (h->algo == algo && h->type == type)
+			return h;
+
+	return NULL;
+}
+
+/**
+ * digest_cache_htable_init - Allocate and initialize the hash table
+ * @digest_cache: Digest cache
+ * @num_digests: Number of digests to add to the hash table
+ * @algo: Algorithm of the digests
+ * @type: Digest type
+ *
+ * This function allocates and initializes the hash table for a given algorithm
+ * and digest type. The number of slots depends on the number of digests to add
+ * to the digest cache, and the constant CONFIG_DIGEST_CACHE_HTABLE_DEPTH
+ * stating the desired average depth of the collision list.
+ *
+ * Return: Zero on success, a negative value otherwise.
+ */
+int digest_cache_htable_init(struct digest_cache *digest_cache, u64 num_digests,
+			     enum hash_algo algo, enum digest_cache_types type)
+{
+	struct digest_cache_htable *h;
+	u32 i;
+
+	if (num_digests == 0)
+		return -EINVAL;
+
+	if (algo >= HASH_ALGO__LAST || type >= DIGEST_CACHE_TYPE__LAST)
+		return -EINVAL;
+
+	h = lookup_htable(digest_cache, algo, type);
+	if (h) {
+		pr_debug("Hash table for algorithm %s and type %s already exists for digest cache %s:%llu\n",
+			 hash_algo_name[algo], digest_cache_types_str[type],
+			 digest_cache->path_str, digest_cache->serial);
+		return 0;
+	}
+
+	h = kmalloc_obj(*h);
+	if (!h)
+		return -ENOMEM;
+
+	h->num_slots = min_t(u64,
+			     DIV_ROUND_UP_ULL(num_digests,
+					      CONFIG_DIGEST_CACHE_HTABLE_DEPTH),
+			     BIT(HASH_KEY_BYTES * BITS_PER_BYTE));
+	h->slots = kvmalloc_array(h->num_slots, sizeof(*h->slots), GFP_KERNEL);
+	if (!h->slots) {
+		kfree(h);
+		return -ENOMEM;
+	}
+
+	for (i = 0; i < h->num_slots; i++)
+		INIT_HLIST_HEAD(&h->slots[i]);
+
+	h->num_digests = 0;
+	h->algo = algo;
+	h->type = type;
+
+	list_add_tail(&h->next, &digest_cache->htables);
+
+	pr_debug("Initialized hash table for digest cache %s:%llu, digests: %llu, slots: %u, algo: %s, type: %s\n",
+		 digest_cache->path_str, digest_cache->serial, num_digests,
+		 h->num_slots, hash_algo_name[algo],
+		 digest_cache_types_str[type]);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(digest_cache_htable_init);
+
+/**
+ * _digest_cache_htable_add - Add a digest entry to the digest cache
+ * @digest_cache: Digest cache
+ * @h: Hash table the digest entry is added to
+ * @entry: Digest entry
+ *
+ * This function adds a digest entry to the digest cache.
+ */
+static void _digest_cache_htable_add(struct digest_cache *digest_cache,
+				     struct digest_cache_htable *h,
+				     struct digest_cache_entry *entry)
+{
+	unsigned int key;
+
+	key = digest_cache_hash_key(entry->digest, h->num_slots);
+	hlist_add_head(&entry->hnext, &h->slots[key]);
+	h->num_digests++;
+	pr_debug("Added digest %s:%*phN of type %s to digest cache %s:%llu, num of %s %s digests: %llu\n",
+		 hash_algo_name[h->algo], hash_digest_size[h->algo],
+		 entry->digest, digest_cache_types_str[h->type],
+		 digest_cache->path_str, digest_cache->serial,
+		 hash_algo_name[h->algo], digest_cache_types_str[h->type],
+		 h->num_digests);
+}
+
+/**
+ * digest_cache_htable_add - Add a new digest to the digest cache
+ * @digest_cache: Digest cache
+ * @digest: Digest to add
+ * @algo: Algorithm of the digest
+ * @type: Digest type
+ *
+ * This function adds a digest extracted from a digest list to the digest cache.
+ *
+ * Return: Zero on success, a negative value otherwise.
+ */
+int digest_cache_htable_add(struct digest_cache *digest_cache, const u8 *digest,
+			    enum hash_algo algo, enum digest_cache_types type)
+{
+	struct digest_cache_entry *entry;
+	struct digest_cache_htable *h;
+	int digest_len;
+
+	if (algo >= HASH_ALGO__LAST || type >= DIGEST_CACHE_TYPE__LAST)
+		return -EINVAL;
+
+	h = lookup_htable(digest_cache, algo, type);
+	if (!h) {
+		pr_debug("No hash table for algorithm %s and type %s was found in digest cache %s:%llu, please initialize one\n",
+			 hash_algo_name[algo], digest_cache_types_str[type],
+			 digest_cache->path_str, digest_cache->serial);
+		return -ENOENT;
+	}
+
+	digest_len = hash_digest_size[algo];
+
+	entry = kmalloc(struct_size(entry, digest, digest_len), GFP_KERNEL);
+	if (!entry)
+		return -ENOMEM;
+
+	memcpy(entry->digest, digest, digest_len);
+
+	_digest_cache_htable_add(digest_cache, h, entry);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(digest_cache_htable_add);
+
+/**
+ * digest_cache_htable_lookup - Search a digest in the digest cache
+ * @file_user: File descriptor of the inode whose digest is looked up
+ * @digest_cache: Digest cache
+ * @digest: Digest to search
+ * @algo: Algorithm of the digest to search
+ * @type: Digest type
+ *
+ * This function searches the passed digest, algorithm and digest type in the
+ * digest cache.
+ *
+ * Return: The passed digest cache if the digest is found, NULL if not.
+ */
+struct digest_cache *
+digest_cache_htable_lookup(struct file *file_user,
+			   struct digest_cache *digest_cache, const u8 *digest,
+			   enum hash_algo algo, enum digest_cache_types type)
+{
+	struct dentry *dentry_user = file_dentry(file_user);
+	struct digest_cache_entry *entry;
+	struct digest_cache_htable *h;
+	unsigned int key;
+	int digest_len;
+	int search_depth = 0;
+
+	if (algo >= HASH_ALGO__LAST || type >= DIGEST_CACHE_TYPE__LAST)
+		return NULL;
+
+	digest_len = hash_digest_size[algo];
+
+	h = lookup_htable(digest_cache, algo, type);
+	if (!h)
+		goto out;
+
+	key = digest_cache_hash_key(digest, h->num_slots);
+
+	hlist_for_each_entry(entry, &h->slots[key], hnext) {
+		if (!memcmp(entry->digest, digest, digest_len)) {
+			pr_debug("Cache hit at depth %d for file %pd, digest %s:%*phN of type %s in digest cache %s:%llu\n",
+				 search_depth, dentry_user,
+				 hash_algo_name[algo], digest_len, digest,
+				 digest_cache_types_str[type],
+				 digest_cache->path_str, digest_cache->serial);
+			return digest_cache;
+		}
+
+		search_depth++;
+	}
+out:
+	pr_debug("Cache miss for file %pd, digest %s:%*phN of type %s not in digest cache %s:%llu\n",
+		 dentry_user, hash_algo_name[algo], digest_len, digest,
+		 digest_cache_types_str[type], digest_cache->path_str,
+		 digest_cache->serial);
+	return NULL;
+}
+EXPORT_SYMBOL_GPL(digest_cache_htable_lookup);
+
+/**
+ * digest_cache_lookup_digest_noretry - Search a digest in digest cache
+ * @file_user: File descriptor of the inode whose digest is looked up
+ * @digest_cache: Digest cache
+ * @digest: Digest to search
+ * @algo: Algorithm of the digest to search
+ * @type: Digest type
+ * @digest_cache_serial: Serial of the found digest cache (updated)
+ *
+ * This function calls digest_cache_htable_lookup(), to perform the
+ * digest lookup. If the latter returns a valid digest cache, this function
+ * updates the digest cache serial.
+ *
+ * Return: Zero if the digest is found, -ENOENT otherwise.
+ */
+int digest_cache_lookup_digest_noretry(struct file *file_user,
+				       struct digest_cache *digest_cache,
+				       const u8 *digest, enum hash_algo algo,
+				       enum digest_cache_types type,
+				       u64 *digest_cache_serial)
+{
+	struct digest_cache *found;
+
+	found = digest_cache_htable_lookup(file_user, digest_cache, digest,
+					   algo, type);
+	if (!found)
+		return -ENOENT;
+
+	*digest_cache_serial = found->serial;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(digest_cache_lookup_digest_noretry);
+
+/**
+ * digest_cache_lookup_digest - Retrieve digest cache and search a digest
+ * @file_user: File descriptor of the inode whose digest is looked up
+ * @digest: Digest to search
+ * @algo: Algorithm of the digest to search
+ * @type: Digest type
+ *
+ * This function first calls digest_cache_get(), to retrieve the digest cache
+ * for the digest lookup.
+ *
+ * Then, it calls digest_cache_lookup_digest_noretry() to perform the digest
+ * lookup.
+ *
+ * Finally, this function releases the digest cache used for the lookup and
+ * returns to the caller.
+ *
+ * Callers must not hold the inode lock of the request inode, due to possible
+ * lock inversion with other VFS operations (e.g. rename).
+ *
+ * Return: The digest cache serial if the digest is found, zero if not.
+ */
+u64 digest_cache_lookup_digest(struct file *file_user, const u8 *digest,
+			       enum hash_algo algo,
+			       enum digest_cache_types type)
+{
+	struct digest_cache *digest_cache;
+	u64 found_serial;
+	int ret;
+
+	if (!S_ISREG(file_inode(file_user)->i_mode) ||
+	    digest_cache_managed_file(file_user))
+		return 0;
+
+	lockdep_assert_not_held(&file_inode(file_user)->i_rwsem);
+
+	digest_cache = digest_cache_get(file_user);
+	if (!digest_cache)
+		return 0;
+
+	ret = digest_cache_lookup_digest_noretry(file_user, digest_cache,
+						 digest, algo, type,
+						 &found_serial);
+	if (ret < 0)
+		found_serial = 0;
+
+	digest_cache_put(digest_cache);
+	return found_serial;
+}
+EXPORT_SYMBOL_GPL(digest_cache_lookup_digest);
+
+/**
+ * digest_cache_htable_free - Free the hash tables
+ * @digest_cache: Digest cache
+ *
+ * This function removes all digests from all hash tables in the digest cache,
+ * and frees the memory.
+ */
+void digest_cache_htable_free(struct digest_cache *digest_cache)
+{
+	struct digest_cache_htable *h, *h_tmp;
+	struct digest_cache_entry *p;
+	struct hlist_node *q;
+	u32 i;
+
+	list_for_each_entry_safe(h, h_tmp, &digest_cache->htables, next) {
+		for (i = 0; i < h->num_slots; i++) {
+			hlist_for_each_entry_safe(p, q, &h->slots[i], hnext) {
+				hlist_del(&p->hnext);
+				pr_debug("Removed digest %s:%*phN from digest cache %s:%llu\n",
+					 hash_algo_name[h->algo],
+					 hash_digest_size[h->algo], p->digest,
+					 digest_cache->path_str,
+					 digest_cache->serial);
+				kfree(p);
+			}
+		}
+
+		list_del(&h->next);
+		kvfree(h->slots);
+		kfree(h);
+	}
+}

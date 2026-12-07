@@ -109,6 +109,8 @@ static void digest_cache_free(struct digest_cache *digest_cache)
 	xa_cmpxchg(&digest_cache_serials, (unsigned long)digest_cache->serial,
 		   digest_cache, NULL, 0);
 
+	digest_cache_htable_free(digest_cache);
+
 	pr_debug("Freed digest cache %s:%llu\n", digest_cache->path_str,
 		 digest_cache->serial);
 	kfree(digest_cache->path_str);
@@ -148,6 +150,8 @@ static struct digest_cache *digest_cache_alloc_init(const char *path_str,
 	digest_cache->serial = atomic64_inc_return(&digest_cache_next_serial);
 	digest_cache->seq_num = seq_num;
 	digest_cache->flags = BIT(INIT_IN_PROGRESS);
+
+	INIT_LIST_HEAD(&digest_cache->htables);
 
 	ret = xa_insert(&digest_cache_serials,
 			(unsigned long)digest_cache->serial, digest_cache,
@@ -501,6 +505,9 @@ static void _digest_cache_put(struct digest_cache *digest_cache,
 			      const char *caller, int line)
 {
 	struct digest_cache *to_free;
+
+	/* Due to kvfree() of the hash tables. */
+	might_sleep();
 
 	to_free = _digest_cache_unref(digest_cache, caller, line);
 	if (!to_free)
