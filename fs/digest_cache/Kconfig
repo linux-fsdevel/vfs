@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-2.0 OR MIT
+config INTEGRITY_DIGEST_CACHE
+	bool "Integrity Digest Cache"
+	select FSNOTIFY
+	help
+	  This option enables a new component able to maintain a per inode cache
+	  of reference digests extracted from digest list files. It allows its
+	  users to query a digest for a given inode and to make a decision upon
+	  the query result.
+
+	  Digests can be extracted from supported data formats (e.g. a
+	  TLV-based format). Support for more formats can be added through
+	  third-party kernel modules.

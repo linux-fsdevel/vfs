@@ -10654,6 +10654,13 @@ F:	Documentation/power/freezing-of-tasks.rst
 F:	include/linux/freezer.h
 F:	kernel/freezer.c
 
+FS: INTEGRITY DIGEST CACHE
+M:	Roberto Sassu <roberto.sassu@huawei.com>
+L:	linux-fsdevel@vger.kernel.org
+S:	Maintained
+F:	fs/digest_cache/
+F:	include/linux/digest_cache.h
+
 FSCRYPT: FILE SYSTEM LEVEL ENCRYPTION SUPPORT
 M:	Eric Biggers <ebiggers@kernel.org>
 M:	Theodore Y. Ts'o <tytso@mit.edu>

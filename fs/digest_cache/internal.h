@@ -1,0 +1,140 @@
+/* SPDX-License-Identifier: GPL-2.0 OR MIT */
+/*
+ * Copyright (C) 2023-2026 Huawei Technologies Duesseldorf GmbH
+ *
+ * Author: Roberto Sassu <roberto.sassu@huawei.com>
+ *
+ * Internal header of the Integrity Digest Cache.
+ */
+
+#ifndef _DIGEST_CACHE_INTERNAL_H
+#define _DIGEST_CACHE_INTERNAL_H
+
+#include <linux/fsnotify_backend.h>
+#include <linux/digest_cache.h>
+
+/**
+ * struct digest_cache - Digest cache
+ * @rcu: RCU head for freeing the digest cache after the grace period
+ * @ref_count: Number of references to the digest cache
+ * @path_str: Path of the digest list the digest cache was created from
+ * @serial: Serial number
+ * @seq_num: Sequence number for global changes
+ *
+ * This structure represents a cache of digests extracted from a digest list.
+ */
+struct digest_cache {
+	struct rcu_head rcu;
+	refcount_t ref_count;
+	char *path_str;
+	u64 serial;
+	u64 seq_num;
+};
+
+/**
+ * struct digest_cache_mark - Digest cache pointer in the inode mark
+ * @mark: Filesystem mark
+ * @dig_owner: Digest cache created from this inode
+ * @dig_mutex: Protects the other fields except for @mark
+ *
+ * This structure contains a reference to the created digest cache, protected
+ * by a mutex.
+ */
+struct digest_cache_mark {
+	struct fsnotify_mark mark;
+	struct digest_cache *dig_owner;
+	struct mutex dig_mutex;
+};
+
+extern struct fsnotify_group *digest_cache_group;
+
+/**
+ * digest_cache_mark_inode - Get digest cache mark from inode
+ * @inode_mark: Inode fsnotify mark
+ *
+ * This function gets the digest cache mark from the inode fsnotify mark.
+ *
+ * Return: The digest cache mark.
+ */
+static inline struct digest_cache_mark *
+digest_cache_mark_inode(struct fsnotify_mark *inode_mark)
+{
+	return container_of(inode_mark, struct digest_cache_mark, mark);
+}
+
+/**
+ * digest_cache_put_mark - Put digest cache mark
+ * @dig_mark: Digest cache fsnotify mark
+ *
+ * Release a digest cache mark.
+ */
+static inline void digest_cache_put_mark(struct digest_cache_mark *dig_mark)
+{
+	fsnotify_put_mark(&dig_mark->mark);
+}
+
+/**
+ * _digest_cache_ref - Increase the digest cache reference count
+ * @digest_cache: Digest cache
+ * @caller: Calling function
+ * @line: Line in the source file of the function call
+ * @not_zero: Increment only if the counter didn't reach zero.
+ *
+ * This function increases the reference count of the passed digest cache.
+ *
+ * Return: The passed digest cache, or NULL if @not_zero is true and the
+ *	   reference count is zero.
+ */
+static inline struct digest_cache *
+_digest_cache_ref(struct digest_cache *digest_cache, const char *caller,
+		  int line, bool not_zero)
+{
+	if (not_zero) {
+		if (!refcount_inc_not_zero(&digest_cache->ref_count))
+			return NULL;
+	} else {
+		refcount_inc(&digest_cache->ref_count);
+	}
+
+	pr_debug("Ref (+) digest cache %s:%llu (ref count: %d, [%s:%d])\n",
+		 digest_cache->path_str, digest_cache->serial,
+		 refcount_read(&digest_cache->ref_count), caller, line);
+	return digest_cache;
+}
+
+/**
+ * _digest_cache_unref - Decrease the digest cache reference count
+ * @digest_cache: Digest cache
+ * @caller: Calling function
+ * @line: Line in the source file of the function call
+ *
+ * This function decreases the reference count of the passed digest cache.
+ *
+ * Return: The passed digest cache if ref. count becomes zero, NULL otherwise.
+ */
+static inline struct digest_cache *
+_digest_cache_unref(struct digest_cache *digest_cache, const char *caller,
+		    int line)
+{
+	bool ref_is_zero;
+
+	/* Unreliable ref. count, but cannot decrement before print (UAF). */
+	pr_debug("Ref (-) digest cache %s:%llu (ref count: %d [%s:%d])\n",
+		 digest_cache->path_str, digest_cache->serial,
+		 refcount_read(&digest_cache->ref_count) - 1, caller, line);
+
+	ref_is_zero = refcount_dec_and_test(&digest_cache->ref_count);
+	return (ref_is_zero) ? digest_cache : NULL;
+}
+
+#define digest_cache_ref(cache) \
+	_digest_cache_ref(cache, __func__, __LINE__, false)
+#define digest_cache_ref_not_zero(cache) \
+	_digest_cache_ref(cache, __func__, __LINE__, true)
+#define digest_cache_unref(cache) _digest_cache_unref(cache, __func__, __LINE__)
+
+/* main.c */
+struct digest_cache_mark *digest_cache_get_mark(struct inode *inode,
+						bool alloc);
+
+#endif /* _DIGEST_CACHE_INTERNAL_H */
