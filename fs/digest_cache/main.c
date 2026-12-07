@@ -110,6 +110,7 @@ static void digest_cache_free(struct digest_cache *digest_cache)
 		   digest_cache, NULL, 0);
 
 	digest_cache_htable_free(digest_cache);
+	digest_cache_verif_free(digest_cache);
 
 	pr_debug("Freed digest cache %s:%llu\n", digest_cache->path_str,
 		 digest_cache->serial);
@@ -187,6 +188,8 @@ static struct digest_cache *digest_cache_alloc_init(const char *path_str,
 	digest_cache->flags = BIT(INIT_IN_PROGRESS);
 
 	INIT_LIST_HEAD(&digest_cache->htables);
+	INIT_LIST_HEAD(&digest_cache->verif_data);
+	spin_lock_init(&digest_cache->lock);
 
 	ret = xa_insert(&digest_cache_serials,
 			(unsigned long)digest_cache->serial, digest_cache,

@@ -73,6 +73,10 @@ bool digest_cache_managed_file(struct file *file);
 u64 digest_cache_lookup_digest(struct file *file_user, const u8 *digest,
 			       enum hash_algo algo,
 			       enum digest_cache_types type);
+int digest_cache_verif_set(struct file *file, const char *verif_id,
+			   const void *data, size_t data_len, gfp_t flags);
+ssize_t digest_cache_verif_read(u64 digest_cache_serial, const char *verif_id,
+				void *buf, size_t buf_len, loff_t offset);
 
 /* Parser API */
 int digest_cache_htable_init(struct digest_cache *digest_cache,
@@ -120,6 +124,20 @@ static inline u64 digest_cache_lookup_digest(struct file *file_user,
 					     enum digest_cache_types type)
 {
 	return 0;
+}
+
+static inline int digest_cache_verif_set(struct file *file,
+					 const char *verif_id, const void *data,
+					 size_t data_len, gfp_t flags)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline ssize_t digest_cache_verif_read(u64 digest_cache_serial,
+					      const char *verif_id, void *buf,
+					      size_t buf_len, loff_t offset)
+{
+	return -EOPNOTSUPP;
 }
 
 static inline int digest_cache_htable_init(struct digest_cache *digest_cache,

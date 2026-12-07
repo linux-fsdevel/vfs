@@ -20,6 +20,23 @@
 #define INVALID_CLEAR		2 /* Digest cache invalid (clear dig_owner). */
 
 /**
+ * struct digest_cache_verif - Verification data of a digest list
+ * @list: Linked list
+ * @verif_id: Identifier of who verified the digest list
+ * @data: Opaque data set by the digest list verifier
+ * @data_len: Length of @data
+ *
+ * This structure contains opaque data containing the result of verification
+ * of the digest list by a verifier.
+ */
+struct digest_cache_verif {
+	struct list_head list;
+	char *verif_id;
+	u8 *data;
+	size_t data_len;
+};
+
+/**
  * struct digest_cache_read_work - Structure to schedule reading a digest list
  * @work: Work structure
  * @file: File descriptor of the digest list to read
@@ -78,6 +95,8 @@ struct digest_cache_htable {
  * @serial: Serial number
  * @seq_num: Sequence number for global changes
  * @flags: Control flags
+ * @verif_data: Verification data regarding the digest list
+ * @lock: Protects verification data modifications
  *
  * This structure represents a cache of digests extracted from a digest list.
  */
@@ -89,6 +108,8 @@ struct digest_cache {
 	u64 serial;
 	u64 seq_num;
 	unsigned long flags;
+	struct list_head verif_data;
+	spinlock_t lock;
 };
 
 /**
@@ -229,5 +250,8 @@ int digest_cache_populate(struct path *digest_list_path,
 
 /* modsig.c */
 size_t digest_cache_strip_modsig(const u8 *data, size_t data_len);
+
+/* verif.c */
+void digest_cache_verif_free(struct digest_cache *digest_cache);
 
 #endif /* _DIGEST_CACHE_INTERNAL_H */
