@@ -1,0 +1,283 @@
+// SPDX-License-Identifier: GPL-2.0 OR MIT
+/*
+ * Copyright (C) 2023-2026 Huawei Technologies Duesseldorf GmbH
+ *
+ * Author: Roberto Sassu <roberto.sassu@huawei.com>
+ *
+ * Manage digest caches from directories.
+ */
+
+#define pr_fmt(fmt) "digest_cache: "fmt
+#include <linux/namei.h>
+#include <linux/file.h>
+
+#include "internal.h"
+
+/**
+ * digest_cache_dir_iter - Digest cache directory iterator
+ * @__ctx: iterate_dir() context
+ * @name: Name of file in the accessed directory
+ * @namelen: String length of @name
+ * @offset: Current position in the directory stream (see man readdir)
+ * @ino: Inode number
+ * @d_type: File type
+ *
+ * This function stores the names of the files in the containing directory in
+ * a linked list. If they are in the format
+ * <seq num>-<digest list format>-<digest list name>, this function orders them
+ * by seq num, so that digest lists are processed in the desired order.
+ * Otherwise, if <seq num>- is not included, it adds the name at the end of
+ * the list.
+ *
+ * If a dir_entry allocation fails, this function stores the error in the
+ * callback buffer, so that it can be returned by
+ * digest_cache_dir_add_entries().
+ *
+ * Return: True to continue processing, false to stop.
+ */
+static bool digest_cache_dir_iter(struct dir_context *__ctx, const char *name,
+				  int namelen, loff_t offset, u64 ino,
+				  unsigned int d_type)
+{
+	struct digest_cache_dir_entry *new_entry, *p;
+	struct digest_cache_readdir_cb *ctx;
+	unsigned int seq_num;
+	char *separator;
+	int ret;
+
+	ctx = container_of(__ctx, typeof(*ctx), ctx);
+
+	/* Ignore DT_UNKNOWN. */
+	if (d_type != DT_REG)
+		return true;
+
+	new_entry = kmalloc(struct_size(new_entry, name, namelen + 1),
+			    GFP_KERNEL);
+	if (!new_entry) {
+		ctx->ret = -ENOMEM;
+		return false;
+	}
+
+	memcpy(new_entry->name, name, namelen);
+	new_entry->name[namelen] = '\0';
+	new_entry->seq_num = UINT_MAX;
+	new_entry->digest_cache = NULL;
+
+	if (new_entry->name[0] < '0' || new_entry->name[0] > '9')
+		goto out;
+
+	separator = strchr(new_entry->name, '-');
+	if (!separator)
+		goto out;
+
+	*separator = '\0';
+	ret = kstrtouint(new_entry->name, 10, &seq_num);
+	*separator = '-';
+	if (ret < 0)
+		goto out;
+
+	new_entry->seq_num = seq_num;
+
+	list_for_each_entry(p, &ctx->digest_cache->dir_entries, list) {
+		if (seq_num < p->seq_num) {
+			list_add(&new_entry->list, p->list.prev);
+			pr_debug("Added %s before %s in dir list\n",
+				 new_entry->name, p->name);
+			return true;
+		}
+	}
+out:
+	list_add_tail(&new_entry->list, &ctx->digest_cache->dir_entries);
+	pr_debug("Added %s to tail of dir list\n", new_entry->name);
+	return true;
+}
+
+/**
+ * digest_cache_dir_add_entries - Add dir entries to a dir digest cache
+ * @digest_list_path: Path structure of the digest list directory
+ * @digest_cache: Dir digest cache
+ *
+ * This function iterates over the entries of a directory, creates a linked
+ * list of file names from that directory.
+ *
+ * Return: Zero on success, a negative value otherwise.
+ */
+int digest_cache_dir_add_entries(struct path *digest_list_path,
+				 struct digest_cache *digest_cache)
+{
+	struct file *dir_file;
+	struct digest_cache_readdir_cb buf = {
+		.ctx.actor = digest_cache_dir_iter,
+		.ctx.pos = 0,
+		.digest_cache = digest_cache,
+		.ret = 0,
+	};
+	int ret;
+
+	dir_file = kernel_file_open(digest_list_path, O_RDONLY,
+				    digest_cache_cred);
+	if (IS_ERR(dir_file)) {
+		ret = PTR_ERR(dir_file);
+		pr_debug("Unable to open digest list directory %s, ret: %d\n",
+			 digest_cache->path_str, ret);
+		return ret;
+	}
+
+	ret = iterate_dir(dir_file, &buf.ctx);
+	if (ret < 0 || buf.ret < 0) {
+		pr_debug("Failed to iterate directory %s\n",
+			 digest_cache->path_str);
+		if (ret == 0)
+			ret = buf.ret;
+	}
+
+	fput(dir_file);
+	return ret;
+}
+
+/**
+ * digest_cache_dir_entry_create - Create a digest cache for a directory entry
+ * @file_user: File descriptor of the file whose digest is looked up
+ * @dir_cache: Directory digest cache
+ * @dir_path: Path structure of the directory
+ * @dir_entry: Directory entry
+ *
+ * This function attempts to create a digest cache for the passed directory
+ * entry. If the operation is successful, it tries to pin under the directory
+ * digest cache spinlock the directory entry digest cache to the directory
+ * digest cache. If pinning fails, it releases the reference returned by
+ * digest_cache_create().
+ *
+ * Return: The directory entry digest cache pointer on success, NULL otherwise.
+ */
+static struct digest_cache *
+digest_cache_dir_entry_create(struct file *file_user,
+			      struct digest_cache *dir_cache,
+			      struct path *dir_path,
+			      struct digest_cache_dir_entry *dir_entry)
+{
+	struct digest_cache *cache, *entry_cache;
+
+	cache = digest_cache_create(file_user, dir_path, dir_cache->path_str,
+				    dir_entry->name, dir_cache->seq_num);
+	if (!cache) {
+		pr_debug("Digest cache for directory entry %s/%s not created (ignore)\n",
+			 dir_cache->path_str, dir_entry->name);
+		return NULL;
+	}
+
+	spin_lock(&dir_cache->lock);
+	entry_cache = dir_entry->digest_cache;
+	if (!entry_cache)
+		dir_entry->digest_cache = cache;
+	spin_unlock(&dir_cache->lock);
+
+	if (entry_cache) {
+		digest_cache_put(cache);
+		return entry_cache;
+	}
+
+	return cache;
+}
+
+/**
+ * digest_cache_dir_lookup_digest - Lookup a digest
+ * @file_user: File descriptor of the file whose digest is looked up
+ * @digest_cache: Dir digest cache
+ * @digest: Digest to search
+ * @algo: Algorithm of the digest to search
+ * @type: Digest type
+ *
+ * This function obtains again the directory digest cache from the path string
+ * (to get the path structure for looking up the directory entries) and checks
+ * that the one passed to this function and the one obtained are the same.
+ *
+ * Then, it iterates over the linked list created by
+ * digest_cache_dir_add_entries(), obtains the digest cache of the
+ * others with digest_cache_dir_entry_create() if necessary, and searches the
+ * digest in them.
+ *
+ * Return: A digest cache pointer if the digest is found, NULL if not, the
+ *         -EAGAIN error pointer if the dir digest cache changed since get.
+ */
+struct digest_cache *
+digest_cache_dir_lookup_digest(struct file *file_user,
+			       struct digest_cache *digest_cache,
+			       const u8 *digest, enum hash_algo algo,
+			       enum digest_cache_types type)
+{
+	struct digest_cache *dir_cache, *cache, *found = NULL;
+	struct digest_cache_dir_entry *dir_entry;
+	struct path dir_path;
+	int ret;
+
+	if (list_empty(&digest_cache->dir_entries))
+		return NULL;
+
+	scoped_with_init_fs()
+		ret = kern_path(digest_cache->path_str, 0, &dir_path);
+	if (ret < 0) {
+		pr_debug("Cannot find path %s\n", digest_cache->path_str);
+		return NULL;
+	}
+
+	dir_cache = digest_cache_create(file_user, &dir_path,
+					digest_cache->path_str, NULL,
+					digest_cache->seq_num);
+	if (dir_cache != digest_cache) {
+		pr_debug("Dir digest cache mismatch for path %s\n",
+			 digest_cache->path_str);
+
+		if (dir_cache) {
+			digest_cache_put(dir_cache);
+			found = ERR_PTR(-EAGAIN);
+		}
+
+		path_put(&dir_path);
+		return found;
+	}
+
+	list_for_each_entry(dir_entry, &digest_cache->dir_entries, list) {
+		spin_lock(&dir_cache->lock);
+		cache = dir_entry->digest_cache;
+		spin_unlock(&dir_cache->lock);
+
+		if (!cache)
+			cache = digest_cache_dir_entry_create(file_user,
+							      dir_cache,
+							      &dir_path,
+							      dir_entry);
+
+		if (!cache)
+			continue;
+
+		found = digest_cache_htable_lookup(file_user, cache, digest,
+						   algo, type);
+		if (found)
+			break;
+	}
+
+	digest_cache_put(dir_cache);
+	path_put(&dir_path);
+	return found;
+}
+
+/**
+ * digest_cache_dir_free - Free the stored file list and put digest caches
+ * @digest_cache: Dir digest cache
+ *
+ * This function frees the file list created by digest_cache_dir_add_entries(),
+ * and puts the digest cache of each directory entry, if a reference exists.
+ */
+void digest_cache_dir_free(struct digest_cache *digest_cache)
+{
+	struct digest_cache_dir_entry *p, *q;
+
+	list_for_each_entry_safe(p, q, &digest_cache->dir_entries, list) {
+		if (p->digest_cache)
+			digest_cache_put(p->digest_cache);
+
+		list_del(&p->list);
+		kfree(p);
+	}
+}

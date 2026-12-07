@@ -257,11 +257,13 @@ EXPORT_SYMBOL_GPL(digest_cache_htable_lookup);
  * @type: Digest type
  * @digest_cache_serial: Serial of the found digest cache (updated)
  *
- * This function calls digest_cache_htable_lookup(), to perform the
- * digest lookup. If the latter returns a valid digest cache, this function
+ * This function calls digest_cache_htable_lookup(), or
+ * digest_cache_dir_lookup_digest() for directory digest caches, to perform the
+ * digest lookup. If those return a valid digest cache, this function
  * updates the digest cache serial.
  *
- * Return: Zero if the digest is found, -ENOENT otherwise.
+ * Return: Zero if the digest is found, -ENOENT if the digest is not found,
+ *	   -EAGAIN if the dir digest cache changed since get.
  */
 int digest_cache_lookup_digest_noretry(struct file *file_user,
 				       struct digest_cache *digest_cache,
@@ -271,8 +273,17 @@ int digest_cache_lookup_digest_noretry(struct file *file_user,
 {
 	struct digest_cache *found;
 
+	if (test_bit(IS_DIR, &digest_cache->flags)) {
+		found = digest_cache_dir_lookup_digest(file_user, digest_cache,
+						       digest, algo, type);
+		goto out;
+	}
+
 	found = digest_cache_htable_lookup(file_user, digest_cache, digest,
 					   algo, type);
+out:
+	if (IS_ERR(found))
+		return PTR_ERR(found);
 	if (!found)
 		return -ENOENT;
 
@@ -297,6 +308,9 @@ EXPORT_SYMBOL_GPL(digest_cache_lookup_digest_noretry);
  * Finally, this function releases the digest cache used for the lookup and
  * returns to the caller.
  *
+ * It retries the above up to HTABLE_LOOKUP_MAX_ATTEMPTS times, if
+ * digest_cache_lookup_digest_noretry() returns -EAGAIN.
+ *
  * Callers must not hold the inode lock of the request inode, due to possible
  * lock inversion with other VFS operations (e.g. rename).
  *
@@ -307,6 +321,7 @@ u64 digest_cache_lookup_digest(struct file *file_user, const u8 *digest,
 			       enum digest_cache_types type)
 {
 	struct digest_cache *digest_cache;
+	unsigned int num_attempts = 0;
 	u64 found_serial;
 	int ret;
 
@@ -316,17 +331,21 @@ u64 digest_cache_lookup_digest(struct file *file_user, const u8 *digest,
 
 	lockdep_assert_not_held(&file_inode(file_user)->i_rwsem);
 
-	digest_cache = digest_cache_get(file_user);
-	if (!digest_cache)
-		return 0;
+	do {
+		digest_cache = digest_cache_get(file_user);
+		if (!digest_cache)
+			return 0;
 
-	ret = digest_cache_lookup_digest_noretry(file_user, digest_cache,
-						 digest, algo, type,
-						 &found_serial);
-	if (ret < 0)
-		found_serial = 0;
+		ret = digest_cache_lookup_digest_noretry(file_user,
+							 digest_cache, digest,
+							 algo, type,
+							 &found_serial);
+		if (ret < 0)
+			found_serial = 0;
 
-	digest_cache_put(digest_cache);
+		digest_cache_put(digest_cache);
+	} while (ret == -EAGAIN && ++num_attempts < HTABLE_LOOKUP_MAX_ATTEMPTS);
+
 	return found_serial;
 }
 EXPORT_SYMBOL_GPL(digest_cache_lookup_digest);

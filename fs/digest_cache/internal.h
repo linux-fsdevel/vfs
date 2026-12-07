@@ -14,10 +14,45 @@
 #include <linux/digest_cache.h>
 #include <linux/workqueue.h>
 
+#define HTABLE_LOOKUP_MAX_ATTEMPTS 10
+
 /* Digest cache bits in flags. */
 #define INIT_IN_PROGRESS	0 /* Digest cache being initialized. */
 #define INVALID_KEEP		1 /* Digest cache invalid (keep dig_owner). */
 #define INVALID_CLEAR		2 /* Digest cache invalid (clear dig_owner). */
+#define IS_DIR			3 /* Digest cache created from dir. */
+
+/**
+ * struct digest_cache_readdir_cb - Structure to store information for dir iter
+ * @ctx: Context structure
+ * @digest_cache: Directory digest cache
+ * @ret: Last result of directory iterator
+ *
+ * This structure stores information to be passed from the iterate_dir() caller
+ * to the directory iterator.
+ */
+struct digest_cache_readdir_cb {
+	struct dir_context ctx;
+	struct digest_cache *digest_cache;
+	int ret;
+};
+
+/**
+ * struct digest_cache_dir_entry - Directory entry
+ * @list: Linked list of directory entries
+ * @digest_cache: Digest cache associated to the directory entry
+ * @seq_num: Sequence number of the directory entry from file name
+ * @name: File name of the directory entry
+ *
+ * This structure represents a directory entry with a digest cache created
+ * from that entry.
+ */
+struct digest_cache_dir_entry {
+	struct list_head list;
+	struct digest_cache *digest_cache;
+	unsigned int seq_num;
+	char name[];
+};
 
 /**
  * struct digest_cache_verif - Verification data of a digest list
@@ -90,19 +125,21 @@ struct digest_cache_htable {
  * struct digest_cache - Digest cache
  * @rcu: RCU head for freeing the digest cache after the grace period
  * @htables: Hash tables (one per algorithm and digest type)
+ * @dir_entries: List of files in a directory and the digest cache
  * @ref_count: Number of references to the digest cache
  * @path_str: Path of the digest list the digest cache was created from
  * @serial: Serial number
  * @seq_num: Sequence number for global changes
  * @flags: Control flags
  * @verif_data: Verification data regarding the digest list
- * @lock: Protects verification data modifications
+ * @lock: Protects verification data and dir digest cache modifications
  *
  * This structure represents a cache of digests extracted from a digest list.
  */
 struct digest_cache {
 	struct rcu_head rcu;
 	struct list_head htables;
+	struct list_head dir_entries;
 	refcount_t ref_count;
 	char *path_str;
 	u64 serial;
@@ -253,5 +290,15 @@ size_t digest_cache_strip_modsig(const u8 *data, size_t data_len);
 
 /* verif.c */
 void digest_cache_verif_free(struct digest_cache *digest_cache);
+
+/* dir.c */
+int digest_cache_dir_add_entries(struct path *digest_list_path,
+				 struct digest_cache *digest_cache);
+struct digest_cache *
+digest_cache_dir_lookup_digest(struct file *file_user,
+			       struct digest_cache *digest_cache,
+			       const u8 *digest, enum hash_algo algo,
+			       enum digest_cache_types type);
+void digest_cache_dir_free(struct digest_cache *digest_cache);
 
 #endif /* _DIGEST_CACHE_INTERNAL_H */

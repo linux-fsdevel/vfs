@@ -111,6 +111,7 @@ static void digest_cache_free(struct digest_cache *digest_cache)
 
 	digest_cache_htable_free(digest_cache);
 	digest_cache_verif_free(digest_cache);
+	digest_cache_dir_free(digest_cache);
 
 	pr_debug("Freed digest cache %s:%llu\n", digest_cache->path_str,
 		 digest_cache->serial);
@@ -124,8 +125,10 @@ static void digest_cache_free(struct digest_cache *digest_cache)
  * @digest_cache: Digest cache being created
  *
  * Initialize the digest cache by calling digest_cache_populate() for regular
- * files. Set the INVALID_CLEAR digest cache flag on transient error, or
- * INVALID_KEEP on the remaining ones (considered permanent).
+ * files, or by calling digest_cache_dir_add_entries() for the digest list
+ * directory (also the IS_DIR flag is set). Set the INVALID_CLEAR digest cache
+ * flag on transient errors, or INVALID_KEEP on the remaining ones (considered
+ * permanent).
  */
 static void digest_cache_init(struct path *digest_list_path,
 			      struct digest_cache *digest_cache)
@@ -135,8 +138,14 @@ static void digest_cache_init(struct path *digest_list_path,
 	int ret = 0;
 
 	inode = d_backing_inode(digest_list_path->dentry);
-	if (S_ISREG(inode->i_mode))
+	if (S_ISREG(inode->i_mode)) {
 		ret = digest_cache_populate(digest_list_path, digest_cache);
+	} else if (S_ISDIR(inode->i_mode)) {
+		set_bit(IS_DIR, &digest_cache->flags);
+
+		ret = digest_cache_dir_add_entries(digest_list_path,
+						   digest_cache);
+	}
 
 	if (ret < 0) {
 		if (ret == -ENOMEM || ret == -ETXTBSY || ret == -EBUSY ||
@@ -189,6 +198,7 @@ static struct digest_cache *digest_cache_alloc_init(const char *path_str,
 
 	INIT_LIST_HEAD(&digest_cache->htables);
 	INIT_LIST_HEAD(&digest_cache->verif_data);
+	INIT_LIST_HEAD(&digest_cache->dir_entries);
 	spin_lock_init(&digest_cache->lock);
 
 	ret = xa_insert(&digest_cache_serials,
