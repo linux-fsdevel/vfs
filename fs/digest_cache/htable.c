@@ -202,7 +202,8 @@ EXPORT_SYMBOL_GPL(digest_cache_htable_add);
  * This function searches the passed digest, algorithm and digest type in the
  * digest cache.
  *
- * Return: The passed digest cache if the digest is found, NULL if not.
+ * Return: The passed digest cache if the digest is found, NULL if not,
+ *	   or the -EAGAIN error pointer if a digest cache reset occurred.
  */
 struct digest_cache *
 digest_cache_htable_lookup(struct file *file_user,
@@ -218,6 +219,12 @@ digest_cache_htable_lookup(struct file *file_user,
 
 	if (algo >= HASH_ALGO__LAST || type >= DIGEST_CACHE_TYPE__LAST)
 		return NULL;
+
+	if (digest_cache_check_reset(digest_cache, false)) {
+		pr_debug("Returning ERR_PTR(-EAGAIN) for %s\n",
+			 digest_cache->path_str);
+		return ERR_PTR(-EAGAIN);
+	}
 
 	digest_len = hash_digest_size[algo];
 
@@ -263,7 +270,8 @@ EXPORT_SYMBOL_GPL(digest_cache_htable_lookup);
  * updates the digest cache serial.
  *
  * Return: Zero if the digest is found, -ENOENT if the digest is not found,
- *	   -EAGAIN if the dir digest cache changed since get.
+ *	   -EAGAIN if the dir digest cache changed since get, or a digest cache
+ *	   reset occurred.
  */
 int digest_cache_lookup_digest_noretry(struct file *file_user,
 				       struct digest_cache *digest_cache,
@@ -458,7 +466,8 @@ int digest_cache_dir_htable_add(struct digest_cache *dir_cache,
  * This function retrieves under RCU read lock the directory entries digest
  * caches indexed by the passed digests, and then searches the digests in them.
  *
- * Return: A file digest cache if the digest is found, NULL if not.
+ * Return: A file digest cache if the digest is found, NULL if not,
+ *	   or the -EAGAIN error pointer if a digest cache reset occurred.
  */
 struct digest_cache *
 digest_cache_dir_htable_lookup(struct file *file_user,

@@ -65,6 +65,8 @@ struct digest_cache_mark *digest_cache_get_mark(struct inode *inode, bool alloc)
 
 	fsnotify_init_mark(&dig_mark->mark, digest_cache_group);
 	dig_mark->mark.flags |= FSNOTIFY_MARK_FLAG_NO_IREF;
+	dig_mark->mark.mask = S_ISDIR(inode->i_mode) ? DIGEST_CACHE_DIR_MASK :
+						       DIGEST_CACHE_FILE_MASK;
 
 	ret = fsnotify_add_inode_mark(&dig_mark->mark, inode, 0);
 	if (!ret)
@@ -417,10 +419,11 @@ static void digest_cache_end_query(struct digest_cache_mark *dig_mark_user)
  * this function returns NULL.
  *
  * After the checks, if dig_owner exists and has the INVALID_CLEAR flag set,
- * this function releases and clears it. If dig_owner is NULL in the inode mark,
- * this function creates a new digest cache with reference count set to 1, sets
- * it to dig_owner (consumes the reference) and consequently increments again
- * the digest cache reference count for the reference returned to the caller.
+ * or the digest cache is reset, this function releases and clears it. If
+ * dig_owner is NULL in the inode mark, this function creates a new digest cache
+ * with reference count set to 1, sets it to dig_owner (consumes the reference)
+ * and consequently increments again the digest cache reference count for the
+ * reference returned to the caller.
  *
  * Otherwise, it simply increments the reference count of the existing
  * dig_owner for the reference returned to the caller.
@@ -463,7 +466,8 @@ struct digest_cache *digest_cache_create(struct file *file_user,
 		goto out_unlock;
 
 	if (dig_mark->dig_owner &&
-	    test_bit(INVALID_CLEAR, &dig_mark->dig_owner->flags)) {
+	    (test_bit(INVALID_CLEAR, &dig_mark->dig_owner->flags) ||
+	     digest_cache_check_reset(dig_mark->dig_owner, false))) {
 		digest_cache_put(dig_mark->dig_owner);
 		WRITE_ONCE(dig_mark->dig_owner, NULL);
 	}
@@ -586,6 +590,10 @@ EXPORT_SYMBOL_GPL(digest_cache_put);
  * On inode eviction/unlink/fs unmount, this function releases the reference
  * to the digest cache stored in the digest_cache_mark structure, and puts the
  * digest_cache_mark itself.
+ *
+ * For dig_owner, also set the RESET bit, to force users to rebuild it,
+ * otherwise they will not get notifications on operations on the corresponding
+ * digest list.
  */
 static void digest_cache_free_mark(struct fsnotify_mark *inode_mark)
 {
@@ -593,13 +601,16 @@ static void digest_cache_free_mark(struct fsnotify_mark *inode_mark)
 
 	dig_mark = digest_cache_mark_inode(inode_mark);
 	mutex_destroy(&dig_mark->dig_mutex);
-	if (dig_mark->dig_owner)
+	if (dig_mark->dig_owner) {
+		set_bit(RESET, &dig_mark->dig_owner->flags);
 		digest_cache_put(dig_mark->dig_owner);
+	}
 
 	kmem_cache_free(digest_cache_mark_cachep, dig_mark);
 }
 
 static const struct fsnotify_ops digest_cache_fsnotify_ops = {
+	.handle_inode_event = digest_cache_handle_inode_event,
 	.free_mark = digest_cache_free_mark,
 };
 

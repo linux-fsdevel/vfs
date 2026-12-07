@@ -237,6 +237,10 @@ digest_cache_dir_entry_create(struct file *file_user,
  * before the directory lookup, and searches the digest in the remaining
  * directory entries digest caches.
  *
+ * Finally, it resets the directory digest cache if the digest cache with the
+ * matching digest is reset, to rebuild the directory digest cache with fresh
+ * directory entries digest caches.
+ *
  * Return: A digest cache pointer if the digest is found, NULL if not, the
  *         -EAGAIN error pointer if the dir digest cache changed since get.
  */
@@ -254,6 +258,9 @@ digest_cache_dir_lookup_digest(struct file *file_user,
 
 	if (list_empty(&digest_cache->dir_entries))
 		return NULL;
+
+	if (digest_cache_check_reset(digest_cache, false))
+		return ERR_PTR(-EAGAIN);
 
 	scoped_with_init_fs()
 		ret = kern_path(digest_cache->path_str, 0, &dir_path);
@@ -312,6 +319,12 @@ digest_cache_dir_lookup_digest(struct file *file_user,
 			break;
 	}
 out:
+	if (found == ERR_PTR(-EAGAIN)) {
+		pr_debug("Resetting %s due to dir entry RESET\n",
+			 digest_cache->path_str);
+		set_bit(RESET, &digest_cache->flags);
+	}
+
 	digest_cache_put(dir_cache);
 	path_put(&dir_path);
 	return found;
@@ -340,6 +353,11 @@ out:
  * After the digests of all directory entries digest cache are added to the
  * directory digest cache hash table, this function calls
  * digest_cache_prefetch_disable() to disable prefetching.
+ *
+ * Finally, it resets the directory digest cache if the digest cache with the
+ * matching file name is reset, to rebuild the directory digest cache with fresh
+ * directory entries digest caches. It also releases the found digest cache and
+ * returns NULL to fall back to direct digest cache creation.
  *
  * Return: A digest cache reference if the file name is found, NULL if not.
  */
@@ -388,6 +406,14 @@ digest_cache_dir_lookup_filename(struct file *file_user, struct path *dir_path,
 	if (atomic_read(&dir_cache->dir_entries_added) ==
 	    dir_cache->dir_num_entries)
 		digest_cache_prefetch_disable(dir_path, path_str);
+
+	if (found && digest_cache_check_reset(found, false)) {
+		pr_debug("Resetting %s due to dir entry RESET\n",
+			 dir_cache->path_str);
+		set_bit(RESET, &dir_cache->flags);
+		digest_cache_put(found);
+		found = NULL;
+	}
 
 	digest_cache_put(dir_cache);
 	return found;

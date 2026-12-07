@@ -77,6 +77,7 @@ int digest_cache_verif_set(struct file *file, const char *verif_id,
 			   const void *data, size_t data_len, gfp_t flags);
 ssize_t digest_cache_verif_read(u64 digest_cache_serial, const char *verif_id,
 				void *buf, size_t buf_len, loff_t offset);
+void digest_cache_reset_all(void);
 
 /* Parser API */
 int digest_cache_htable_init(struct digest_cache *digest_cache,
@@ -138,6 +139,10 @@ static inline ssize_t digest_cache_verif_read(u64 digest_cache_serial,
 					      size_t buf_len, loff_t offset)
 {
 	return -EOPNOTSUPP;
+}
+
+static inline void digest_cache_reset_all(void)
+{
 }
 
 static inline int digest_cache_htable_init(struct digest_cache *digest_cache,

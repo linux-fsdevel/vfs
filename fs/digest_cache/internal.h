@@ -16,15 +16,37 @@
 
 #define HTABLE_LOOKUP_MAX_ATTEMPTS 10
 
+#define DIGEST_CACHE_FILE_MASK	(FS_OPEN | FS_MODIFY | FS_ATTRIB | FS_MOVE_SELF)
+#define DIGEST_CACHE_DIR_MASK	(DIGEST_CACHE_FILE_MASK | FS_CREATE | \
+				 FS_DELETE | FS_MOVED_FROM | FS_MOVED_TO | \
+				 FS_DELETE_SELF | FS_EVENT_ON_CHILD)
+
 /* Digest cache bits in flags. */
 #define INIT_IN_PROGRESS	0 /* Digest cache being initialized. */
 #define INVALID_KEEP		1 /* Digest cache invalid (keep dig_owner). */
 #define INVALID_CLEAR		2 /* Digest cache invalid (clear dig_owner). */
 #define IS_DIR			3 /* Digest cache created from dir. */
+#define RESET			4 /* Digest cache to be recreated. */
 
 /* Digest cache inode metadata bits in flags. */
 #define DIG_PREFETCH_CHECKED	0 /* Checked if prefetching enabled. */
 #define DIG_PREFETCH_ENABLED	1 /* Prefetching enabled. */
+
+#define DIG_EV_INFO(x) { x, #x }
+#define DIG_EV_INFO_BUF_LEN 128
+#define DIG_EV_INFO_NAME_SELF "self"
+
+/**
+ * struct digest_cache_ev_info - Info about an fsnotify event
+ * @bit: Event bit
+ * @name: Event name
+ *
+ * This structure contains info about an fsnotify event.
+ */
+struct digest_cache_ev_info {
+	u32 bit;
+	const char *name;
+};
 
 /**
  * struct digest_cache_entry_dir - Entry of a directory digest cache hash table
@@ -344,5 +366,12 @@ digest_cache_dir_lookup_filename(struct file *file_user, struct path *dir_path,
 				 const char *path_str, const char *filename,
 				 u64 seq_num);
 void digest_cache_dir_free(struct digest_cache *digest_cache);
+
+/* reset.c */
+int digest_cache_handle_inode_event(struct fsnotify_mark *mark, u32 mask,
+				    struct inode *inode, struct inode *dir,
+				    const struct qstr *file_name, u32 cookie);
+bool digest_cache_check_reset(struct digest_cache *digest_cache,
+			      bool check_path);
 
 #endif /* _DIGEST_CACHE_INTERNAL_H */
