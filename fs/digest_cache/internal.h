@@ -47,6 +47,7 @@ struct digest_cache_mark {
 };
 
 extern struct fsnotify_group *digest_cache_group;
+extern struct cred *digest_cache_cred;
 
 /**
  * digest_cache_mark_inode - Get digest cache mark from inode

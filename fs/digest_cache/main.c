@@ -9,11 +9,15 @@
 
 #define pr_fmt(fmt) "digest_cache: "fmt
 
+#include <linux/init_task.h>
 #include <linux/module.h>
+#include <linux/cred.h>
 #include "internal.h"
 
 struct fsnotify_group *digest_cache_group __ro_after_init;
 static struct kmem_cache *digest_cache_mark_cachep __ro_after_init;
+
+struct cred *digest_cache_cred __ro_after_init;
 
 /**
  * digest_cache_get_mark - Get/set digest cache mark
@@ -70,6 +74,21 @@ struct digest_cache_mark *digest_cache_get_mark(struct inode *inode, bool alloc)
 
 	return digest_cache_mark_inode(inode_mark);
 }
+
+/**
+ * digest_cache_managed_file - Check if the passed file desc is managed by us
+ * @file: File descriptor to check
+ *
+ * Determine if the passed file descriptor is managed by the Integrity Digest
+ * Cache.
+ *
+ * Return: True if yes, false otherwise.
+ */
+bool digest_cache_managed_file(struct file *file)
+{
+	return (file->f_cred == digest_cache_cred);
+}
+EXPORT_SYMBOL_GPL(digest_cache_managed_file);
 
 /**
  * digest_cache_free - Free all memory occupied by the digest cache
@@ -144,6 +163,31 @@ static const struct fsnotify_ops digest_cache_fsnotify_ops = {
 };
 
 /**
+ * digest_cache_init_cred - Initialize the Integrity Digest Cache credentials
+ *
+ * This function initializes the Integrity Digest Cache credentials, used for
+ * internal file open. It clears all the capabilities, since they are not
+ * necessary for the operations.
+ *
+ * Return: The created credentials on success, NULL on error.
+ */
+static struct cred *digest_cache_init_cred(void)
+{
+	struct cred *cred;
+
+	cred = prepare_kernel_cred(&init_task);
+	if (!cred)
+		return NULL;
+
+	cap_clear(cred->cap_inheritable);
+	cap_clear(cred->cap_permitted);
+	cap_clear(cred->cap_effective);
+	cap_clear(cred->cap_bset);
+	cap_clear(cred->cap_ambient);
+	return cred;
+}
+
+/**
  * digest_cache_do_init - Initialize the Integrity Digest Cache
  *
  * This function initializes the Integrity Digest Cache.
@@ -151,6 +195,7 @@ static const struct fsnotify_ops digest_cache_fsnotify_ops = {
 static int __init digest_cache_do_init(void)
 {
 	struct fsnotify_group *new_group;
+	int ret;
 
 	digest_cache_mark_cachep = KMEM_CACHE(digest_cache_mark, SLAB_PANIC);
 
@@ -158,8 +203,17 @@ static int __init digest_cache_do_init(void)
 	if (IS_ERR(new_group))
 		return PTR_ERR(new_group);
 
+	digest_cache_cred = digest_cache_init_cred();
+	if (!digest_cache_cred) {
+		ret = -ENOMEM;
+		goto out_group;
+	}
+
 	digest_cache_group = new_group;
 	return 0;
+out_group:
+	fsnotify_put_group(new_group);
+	return ret;
 }
 
 module_init(digest_cache_do_init);

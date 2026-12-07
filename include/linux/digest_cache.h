@@ -19,10 +19,18 @@ struct digest_cache;
 /* Debug API */
 void digest_cache_put(struct digest_cache *digest_cache);
 
+/* Client API */
+bool digest_cache_managed_file(struct file *file);
+
 #else
 
 static inline void digest_cache_put(struct digest_cache *digest_cache)
 {
+}
+
+static inline bool digest_cache_managed_file(struct file *file)
+{
+	return false;
 }
 
 #endif /* CONFIG_INTEGRITY_DIGEST_CACHE */
