@@ -10661,6 +10661,7 @@ S:	Maintained
 F:	Documentation/ABI/testing/sysfs-kernel-digest_cache
 F:	fs/digest_cache/
 F:	include/linux/digest_cache.h
+F:	tools/testing/selftests/digest_cache/
 
 FSCRYPT: FILE SYSTEM LEVEL ENCRYPTION SUPPORT
 M:	Eric Biggers <ebiggers@kernel.org>
