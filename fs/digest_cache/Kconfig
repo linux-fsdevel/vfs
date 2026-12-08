@@ -1,0 +1,69 @@
+# SPDX-License-Identifier: GPL-2.0 OR MIT
+config INTEGRITY_DIGEST_CACHE
+	bool "Integrity Digest Cache"
+	select FSNOTIFY
+	select MODULE_DECOMPRESS if MODULE_COMPRESS
+	help
+	  This option enables a new component able to maintain a per inode cache
+	  of reference digests extracted from digest list files. It allows its
+	  users to query a digest for a given inode and to make a decision upon
+	  the query result.
+
+	  Digests can be extracted from supported data formats (e.g. a
+	  TLV-based format). Support for more formats can be added through
+	  third-party kernel modules, named <format>.ko and installed in
+	  /lib/modules/<kernel ver>/kernel/fs/digest_cache/parsers, either
+	  compressed with the configured algorithm, or uncompressed
+	  (e.g. make M=<dir> INSTALL_MOD_DIR=kernel/fs/digest_cache/parsers
+	  modules_install).
+
+config DIGEST_CACHE_DEFAULT_PATH
+	string "Default path of the digest lists"
+	depends on INTEGRITY_DIGEST_CACHE
+	default "/etc/digest_lists"
+	help
+	  Default path where the Integrity Digest Cache expects to find digest
+	  lists.
+
+	  It can be changed at run-time, by writing the new path to the
+	  sysfs interface.
+
+config DIGEST_CACHE_HTABLE_DEPTH
+	int "Desired average depth of digest cache hash tables"
+	range 1 1024
+	default 30
+	help
+	  Desired average depth of the collision list in the digest cache
+	  hash tables.
+
+	  A smaller number will increase the amount of hash table slots, and
+	  make the search faster. A bigger number will decrease the number of
+	  hash table slots, but make the search slower.
+
+config DIGEST_CACHE_TLV_PARSER
+	tristate "TLV digest list parser"
+	depends on INTEGRITY_DIGEST_CACHE
+	select TLV_PARSER
+	help
+	  Add support for parsing TLV-formatted (Type Length Value)
+	  digest list.
+
+	  The format is flexible enough to introduce more fields without
+	  changing the TLV parser itself.
+
+config DIGEST_CACHE_DIR_SLOTS
+	int "Number of hash table slots in a directory digest cache"
+	range 1 65536
+	default 16384
+	help
+	  Specify the number of hash table slots in the directory digest cache
+	  hash table. This hash table indexes the directory entries digest
+	  caches by the digests they hold.
+
+	  Values above 65536 are not in range, since the number of possible
+	  slots derives from the first two bytes of the digest (set in
+	  HASH_KEY_BYTES).
+
+	  The default of 16384 gives about 4 candidate digest caches per slot
+	  with 65536 digests across the directory entries. Larger values trade
+	  memory (8 bytes per slot) for shorter lookups.

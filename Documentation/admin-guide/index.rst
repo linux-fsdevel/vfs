@@ -127,6 +127,7 @@ Block-layer and filesystem administration
    device-mapper/index
    ext4
    filesystem-monitoring
+   digest_cache
    nfs/index
    iostats
    jfs
