@@ -1977,20 +1977,28 @@ out_unlock:
  * thread exiting situation: Any one of threads should invalidate its
  * '/proc/<tgid>/task/<pid>' dentry before released.
  */
-static struct inode *proc_pid_make_base_inode(struct super_block *sb,
+static struct inode *proc_pid_make_base_inode(struct dentry *dentry,
 				struct task_struct *task, umode_t mode)
 {
 	struct inode *inode;
 	struct proc_inode *ei;
 	struct pid *pid;
 
-	inode = proc_pid_make_inode(sb, task, mode);
+	inode = proc_pid_make_inode(dentry->d_sb, task, mode);
 	if (!inode)
 		return NULL;
 
-	/* Let proc_flush_pid find this directory inode */
 	ei = PROC_I(inode);
 	pid = ei->pid;
+
+	/* de_thread() can have given @task another pid since it was found */
+	if (pid_nr_ns(pid, proc_pid_ns(dentry->d_sb)) !=
+	    name_to_int(&dentry->d_name)) {
+		iput(inode);
+		return NULL;
+	}
+
+	/* Let proc_flush_pid find this directory inode */
 	spin_lock(&pid->lock);
 	hlist_add_head_rcu(&ei->sibling_inodes, &pid->inodes);
 	spin_unlock(&pid->lock);
@@ -3635,7 +3643,7 @@ static struct dentry *proc_pid_instantiate(struct dentry * dentry,
 {
 	struct inode *inode;
 
-	inode = proc_pid_make_base_inode(dentry->d_sb, task,
+	inode = proc_pid_make_base_inode(dentry, task,
 					 S_IFDIR | S_IRUGO | S_IXUGO);
 	if (!inode)
 		return ERR_PTR(-ENOENT);
@@ -3946,7 +3954,7 @@ static struct dentry *proc_task_instantiate(struct dentry *dentry,
 	struct task_struct *task, const void *ptr)
 {
 	struct inode *inode;
-	inode = proc_pid_make_base_inode(dentry->d_sb, task,
+	inode = proc_pid_make_base_inode(dentry, task,
 					 S_IFDIR | S_IRUGO | S_IXUGO);
 	if (!inode)
 		return ERR_PTR(-ENOENT);
