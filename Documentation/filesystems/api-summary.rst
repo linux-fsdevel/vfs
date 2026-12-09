@@ -32,6 +32,9 @@ Inode Handling
 .. kernel-doc:: fs/bad_inode.c
    :export:
 
+.. kernel-doc:: fs/anon_inodes.c
+   :export:
+
 Registration and Superblocks
 ----------------------------
 
@@ -47,8 +50,29 @@ File Locks
 .. kernel-doc:: fs/locks.c
    :internal:
 
+File Attribute & ACL Functions
+------------------------------
+
+.. kernel-doc:: fs/file_attr.c
+   :export:
+
+.. kernel-doc:: fs/attr.c
+   :export:
+
+.. kernel-doc:: fs/xattr.c
+   :export:
+
+.. kernel-doc:: fs/posix_acl.c
+   :export:
+
+.. kernel-doc:: fs/stat.c
+   :export:
+
 Other Functions
 ---------------
+
+.. kernel-doc:: fs/ioctl.c
+   :export:
 
 .. kernel-doc:: fs/mpage.c
    :export:
@@ -57,6 +81,9 @@ Other Functions
    :export:
 
 .. kernel-doc:: fs/open.c
+   :export:
+
+.. kernel-doc:: fs/fs_dirent.c
    :export:
 
 .. kernel-doc:: block/bio.c
@@ -71,12 +98,6 @@ Other Functions
 .. kernel-doc:: fs/fs-writeback.c
    :export:
 
-.. kernel-doc:: fs/anon_inodes.c
-   :export:
-
-.. kernel-doc:: fs/attr.c
-   :export:
-
 .. kernel-doc:: fs/d_path.c
    :export:
 
@@ -86,19 +107,16 @@ Other Functions
 .. kernel-doc:: fs/libfs.c
    :export:
 
-.. kernel-doc:: fs/posix_acl.c
-   :export:
-
-.. kernel-doc:: fs/stat.c
-   :export:
-
 .. kernel-doc:: fs/sync.c
    :export:
 
-.. kernel-doc:: fs/xattr.c
+.. kernel-doc:: fs/mnt_idmapping.c
    :export:
 
 .. kernel-doc:: fs/namespace.c
+   :export:
+
+.. kernel-doc:: fs/fs_parser.c
    :export:
 
 The proc filesystem
