@@ -215,6 +215,7 @@ struct pidfd_info {
 		__u32 coredump_mask;
 		__u32 coredump_signal;
 		__u32 coredump_code;
+		__u32 coredump_pad;
 	};
 	__u64 supported_mask;
 };
