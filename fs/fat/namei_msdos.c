@@ -471,11 +471,11 @@ static int msdos_link(struct dentry *old_dentry, struct inode *dir,
 	inode_inc_iversion(dir);
 
 	old_attrs = MSDOS_I(inode)->i_attrs;
-	fat_attach(inode, sinfo.i_pos);
 	if (is_hid)
 		MSDOS_I(inode)->i_attrs |= ATTR_HIDDEN;
 	else
 		MSDOS_I(inode)->i_attrs &= ~ATTR_HIDDEN;
+	fat_attach(inode, sinfo.i_pos);
 	mark_inode_dirty(inode);
 	if (IS_DIRSYNC(dir)) {
 		/* FIXME: this sync should be done within msdos_add_entry() */
@@ -588,11 +588,11 @@ static int do_msdos_rename(struct inode *old_dir, unsigned char *old_name,
 	inode_inc_iversion(new_dir);
 
 	fat_detach(old_inode);
-	fat_attach(old_inode, new_i_pos);
 	if (is_hid)
 		MSDOS_I(old_inode)->i_attrs |= ATTR_HIDDEN;
 	else
 		MSDOS_I(old_inode)->i_attrs &= ~ATTR_HIDDEN;
+	fat_attach(old_inode, new_i_pos);
 	mark_inode_dirty(old_inode);
 	if (IS_DIRSYNC(new_dir)) {
 		err = sync_inode_metadata(old_inode, 1);
