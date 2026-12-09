@@ -2667,7 +2667,11 @@ int ntfs_set_label(struct ntfs_sb_info *sbi, u8 *label, int len)
 	if (!uni)
 		return -ENOMEM;
 
-	err = ntfs_nls_to_utf16(sbi, label, len, uni, (PATH_MAX - 2) / 2,
+	/*
+	 * The lengths in struct cpu_str are u8. Convert no more than one unit
+	 * past the limit, so a longer label cannot wrap them and pass below.
+	 */
+	err = ntfs_nls_to_utf16(sbi, label, len, uni, NTFS_LABEL_MAX_LENGTH + 1,
 				UTF16_LITTLE_ENDIAN);
 	if (err < 0)
 		goto out;
@@ -2701,8 +2705,9 @@ int ntfs_set_label(struct ntfs_sb_info *sbi, u8 *label, int len)
 	/* update cached value of current label. */
 	if (len >= ARRAY_SIZE(sbi->volume.label))
 		len = ARRAY_SIZE(sbi->volume.label) - 1;
-	memcpy(sbi->volume.label, label, len);
-	sbi->volume.label[len] = 0;
+	/* FS_IOC_GETFSLABEL copies the whole array, so clear the old tail. */
+	memcpy_and_pad(sbi->volume.label, sizeof(sbi->volume.label), label,
+		       len, 0);
 	mark_inode_dirty_sync(&ni->vfs_inode);
 
 unlock_out:
