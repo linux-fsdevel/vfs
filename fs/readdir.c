@@ -75,6 +75,27 @@ int wrap_directory_iterator(struct file *file,
 }
 EXPORT_SYMBOL(wrap_directory_iterator);
 
+/*
+ * Where a directory that was read to its end is parked, 0 if it isn't.
+ *
+ * Most directories never get anywhere near INT_MAX and are parked there with
+ * FOP_DIR_EOF. ext4 and btrfs positions use 63 bits for a caller that can take
+ * them, such a caller is parked at LLONG_MAX with FOP_DIR_EOF64. A caller that
+ * has to fit the position into 32 bits can't, see dir_pos_is_32bit(). The
+ * directory's ->llseek() has to accept the position.
+ */
+loff_t dir_eof_pos(const struct file *file)
+{
+	fop_flags_t flags = file->f_op->fop_flags;
+
+	if ((flags & FOP_DIR_EOF64) && !dir_pos_is_32bit(file))
+		return LLONG_MAX;
+	if (flags & FOP_DIR_EOF)
+		return INT_MAX;
+	return 0;
+}
+EXPORT_SYMBOL(dir_eof_pos);
+
 /* Whether @file can be read, once for a whole call. */
 static int iterate_dir_permission(struct file *file)
 {
@@ -107,7 +128,15 @@ static int iterate_dir_pass(struct file *file, struct dir_context *ctx)
 	res = -ENOENT;
 	if (!IS_DEADDIR(inode)) {
 		ctx->pos = file->f_pos;
+		ctx->eof = false;
 		res = file->f_op->iterate_shared(file, ctx);
+		if (res >= 0 && ctx->eof) {
+			loff_t eof = dir_eof_pos(file);
+
+			/* Never back, a directory can end past it. */
+			if (eof && ctx->pos <= eof)
+				ctx->pos = eof;
+		}
 		file->f_pos = ctx->pos;
 	}
 	if (locked)
@@ -336,9 +365,15 @@ static int do_getdents(unsigned int fd, void __user *dirent, unsigned int count,
 		.ctx.atomic = true,
 	};
 	int len, left, size, copied = 0, error;
+	loff_t eof;
 
 	if (fd_empty(f))
 		return -EBADF;
+
+	/* Read to its end and nobody has moved it since. */
+	eof = dir_eof_pos(fd_file(f));
+	if (eof && fd_file(f)->f_pos == eof)
+		return IS_DEADDIR(file_inode(fd_file(f))) ? -ENOENT : 0;
 
 	/* Checked and reported once for the call, not for every pass. */
 	error = iterate_dir_permission(fd_file(f));
