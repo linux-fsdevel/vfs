@@ -332,7 +332,6 @@ static int do_getdents(unsigned int fd, void __user *dirent, unsigned int count,
 	void *kbuf __free(kfree) = NULL;
 	struct getdents_buf buf = {
 		.ctx.actor = actor,
-		.ctx.dt_flags_mask = FILLDIR_FLAG_NOINTR,
 	};
 	int len, left, size, copied = 0, error;
 
@@ -417,10 +416,6 @@ static bool filldir(struct dir_context *ctx, const char *name, int namlen,
 	struct getdents_buf *buf = container_of(ctx, struct getdents_buf, ctx);
 	unsigned long d_ino;
 	int reclen = ALIGN(dirent_size(dirent, namlen + 2), sizeof(long));
-	unsigned int flags = d_type;
-
-	BUILD_BUG_ON(FILLDIR_FLAG_NOINTR & S_DT_MASK);
-	d_type &= S_DT_MASK;
 
 	buf->error = verify_dirent_namelen(namlen);
 	if (unlikely(buf->error))
@@ -438,9 +433,6 @@ static bool filldir(struct dir_context *ctx, const char *name, int namlen,
 
 	dirent = buf->curr;
 	prev = buf->prev;
-
-	if (!(flags & FILLDIR_FLAG_NOINTR) && prev != dirent && signal_pending(current))
-		return false;
 
 	/* This might be 'dirent->d_off', but if so it will get overwritten */
 	prev->d_off = offset;
@@ -487,10 +479,6 @@ static bool filldir64(struct dir_context *ctx, const char *name, int namlen,
 	struct linux_dirent64 *dirent, *prev;
 	struct getdents_buf *buf = container_of(ctx, struct getdents_buf, ctx);
 	int reclen = ALIGN(dirent_size(dirent, namlen + 1), sizeof(u64));
-	unsigned int flags = d_type;
-
-	BUILD_BUG_ON(FILLDIR_FLAG_NOINTR & S_DT_MASK);
-	d_type &= S_DT_MASK;
 
 	buf->error = verify_dirent_namelen(namlen);
 	if (unlikely(buf->error))
@@ -503,9 +491,6 @@ static bool filldir64(struct dir_context *ctx, const char *name, int namlen,
 
 	dirent = buf->curr;
 	prev = buf->prev;
-
-	if (!(flags & FILLDIR_FLAG_NOINTR) && prev != dirent && signal_pending(current))
-		return false;
 
 	/* This might be 'dirent->d_off', but if so it will get overwritten */
 	prev->d_off = offset;
@@ -640,10 +625,6 @@ static bool compat_filldir(struct dir_context *ctx, const char *name, int namlen
 	struct getdents_buf *buf = container_of(ctx, struct getdents_buf, ctx);
 	compat_ulong_t d_ino;
 	int reclen = ALIGN(dirent_size(dirent, namlen + 2), sizeof(compat_long_t));
-	unsigned int flags = d_type;
-
-	BUILD_BUG_ON(FILLDIR_FLAG_NOINTR & S_DT_MASK);
-	d_type &= S_DT_MASK;
 
 	buf->error = verify_dirent_namelen(namlen);
 	if (unlikely(buf->error))
@@ -661,9 +642,6 @@ static bool compat_filldir(struct dir_context *ctx, const char *name, int namlen
 
 	dirent = buf->curr;
 	prev = buf->prev;
-
-	if (!(flags & FILLDIR_FLAG_NOINTR) && prev != dirent && signal_pending(current))
-		return false;
 
 	/* This might be 'dirent->d_off', but if so it will get overwritten */
 	prev->d_off = offset;
