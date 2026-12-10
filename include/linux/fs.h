@@ -1863,6 +1863,8 @@ struct dir_context {
 	int count;
 	/* room over all passes of this call, 0 if there is just one */
 	int total;
+	/* @actor doesn't sleep or fault, it can be called with locks held */
+	bool atomic;
 	/*
 	 * Set by ->iterate_shared() to free what it kept in @private for the
 	 * next pass. A caller that sets @total calls it at the end.
