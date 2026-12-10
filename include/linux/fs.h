@@ -1861,8 +1861,16 @@ struct dir_context {
 	 * INT_MAX  unlimited
 	 */
 	int count;
+	/* room over all passes of this call, 0 if there is just one */
+	int total;
 	/* @actor supports these flags in d_type high bits */
 	unsigned int dt_flags_mask;
+	/*
+	 * Set by ->iterate_shared() to free what it kept in @private for the
+	 * next pass. A caller that sets @total calls it at the end.
+	 */
+	void (*done)(struct dir_context *ctx);
+	void *private;
 };
 
 /* If OR-ed with d_type, pending signals are not checked */

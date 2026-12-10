@@ -21,6 +21,7 @@
 #include <linux/unistd.h>
 #include <linux/compat.h>
 #include <linux/uaccess.h>
+#include <linux/sizes.h>
 
 #define dirent_size(dirent, len) offsetof(typeof(*(dirent)), d_name[len])
 
@@ -71,28 +72,33 @@ int wrap_directory_iterator(struct file *file,
 }
 EXPORT_SYMBOL(wrap_directory_iterator);
 
-int iterate_dir(struct file *file, struct dir_context *ctx)
+/* Whether @file can be read, once for a whole call. */
+static int iterate_dir_permission(struct file *file)
+{
+	int res;
+
+	if (!file->f_op->iterate_shared)
+		return -ENOTDIR;
+
+	res = security_file_permission(file, MAY_READ);
+	if (res)
+		return res;
+
+	return fsnotify_file_perm(file, MAY_READ);
+}
+
+/* One pass over the directory. */
+static int iterate_dir_pass(struct file *file, struct dir_context *ctx)
 {
 	struct inode *inode = file_inode(file);
 	/* never an entry, never removed: nothing for the lock to keep still */
 	bool locked = !(file->f_op->fop_flags & FOP_IMMUTABLE);
-	int res = -ENOTDIR;
-
-	if (!file->f_op->iterate_shared)
-		goto out;
-
-	res = security_file_permission(file, MAY_READ);
-	if (res)
-		goto out;
-
-	res = fsnotify_file_perm(file, MAY_READ);
-	if (res)
-		goto out;
+	int res;
 
 	if (locked) {
 		res = down_read_killable(&inode->i_rwsem);
 		if (res)
-			goto out;
+			return res;
 	}
 
 	res = -ENOENT;
@@ -100,12 +106,29 @@ int iterate_dir(struct file *file, struct dir_context *ctx)
 		ctx->pos = file->f_pos;
 		res = file->f_op->iterate_shared(file, ctx);
 		file->f_pos = ctx->pos;
-		fsnotify_access(file);
-		file_accessed(file);
 	}
 	if (locked)
 		inode_unlock_shared(inode);
-out:
+	return res;
+}
+
+/* Once for a whole call, unless the directory went away. */
+static void iterate_dir_accessed(struct file *file)
+{
+	if (IS_DEADDIR(file_inode(file)))
+		return;
+	fsnotify_access(file);
+	file_accessed(file);
+}
+
+int iterate_dir(struct file *file, struct dir_context *ctx)
+{
+	int res = iterate_dir_permission(file);
+
+	if (res)
+		return res;
+	res = iterate_dir_pass(file, ctx);
+	iterate_dir_accessed(file);
 	return res;
 }
 EXPORT_SYMBOL(iterate_dir);
@@ -236,13 +259,17 @@ SYSCALL_DEFINE3(old_readdir, unsigned int, fd,
 
 #endif /* __ARCH_WANT_OLD_READDIR */
 
-#define GETDENTS_BUFSIZE PAGE_SIZE
+/* The entry with the longest name has to fit. */
+#define GETDENTS_BUFSIZE	SZ_8K
+static_assert(GETDENTS_BUFSIZE >=
+	      ALIGN(sizeof(struct linux_dirent64) + PATH_MAX, sizeof(u64)));
 
 /* What a call of the getdents family collects its entries in. */
 struct getdents_buf {
 	struct dir_context ctx;
 	void *curr;	/* where the next entry goes */
 	void *prev;	/* the last entry, @curr if there is none */
+	int need;	/* size of the entry that didn't fit anymore */
 	int error;
 };
 
@@ -260,33 +287,69 @@ static int do_getdents(unsigned int fd, void __user *dirent, unsigned int count,
 		.ctx.actor = actor,
 		.ctx.dt_flags_mask = FILLDIR_FLAG_NOINTR,
 	};
-	int error;
+	int len, left, size, copied = 0, error;
 
 	if (fd_empty(f))
 		return -EBADF;
 
-	if (count > GETDENTS_BUFSIZE)
-		count = GETDENTS_BUFSIZE;
-	kbuf = kmalloc(count, GFP_KERNEL);
+	/* Checked and reported once for the call, not for every pass. */
+	error = iterate_dir_permission(fd_file(f));
+	if (error)
+		return error;
+
+	left = min_t(unsigned int, count, INT_MAX);
+	/* Most directories fit into 4k. */
+	size = min(left, SZ_4K);
+	kbuf = kmalloc(size, GFP_KERNEL);
 	if (!kbuf)
 		return -ENOMEM;
 
-	buf.ctx.count = count;
-	buf.curr = kbuf;
-	buf.prev = kbuf;
+	do {
+		/* A larger directory or entry, go on with 8k. */
+		if (buf.need && size < GETDENTS_BUFSIZE) {
+			size = GETDENTS_BUFSIZE;
+			kfree(kbuf);
+			kbuf = kmalloc(size, GFP_KERNEL);
+			if (!kbuf) {
+				error = -ENOMEM;
+				break;
+			}
+		}
 
-	error = iterate_dir(fd_file(f), &buf.ctx);
-	if (error >= 0)
-		error = buf.error;
+		buf.curr = kbuf;
+		buf.prev = kbuf;
+		buf.need = 0;
+		buf.error = 0;
+		buf.ctx.count = min(left, size);
+		buf.ctx.total = left;
 
-	count -= buf.ctx.count;
-	if (!count)
-		return error;
+		error = iterate_dir_pass(fd_file(f), &buf.ctx);
+		if (error >= 0)
+			error = buf.error;
+		len = buf.curr - kbuf;
+		if (len) {
+			set_off(buf.prev, buf.ctx.pos);
+			/* These entries are gone, don't report the ones before. */
+			if (copy_to_user(dirent + copied, kbuf, len)) {
+				copied = 0;
+				error = -EFAULT;
+				break;
+			}
+			copied += len;
+			left -= len;
+		}
+		/*
+		 * Go on if @kbuf was full and the caller has room for the entry.
+		 * A signal ends the call once it has something to return.
+		 */
+	} while (buf.need && buf.need <= left &&
+		 !(copied && signal_pending(current)));
 
-	set_off(buf.prev, buf.ctx.pos);
-	if (copy_to_user(dirent, kbuf, count))
-		return -EFAULT;
-	return count;
+	iterate_dir_accessed(fd_file(f));
+	/* The filesystem may have kept something for the next pass. */
+	if (buf.ctx.done)
+		buf.ctx.done(&buf.ctx);
+	return copied ?: error;
 }
 
 /*
@@ -316,8 +379,10 @@ static bool filldir(struct dir_context *ctx, const char *name, int namlen,
 	if (unlikely(buf->error))
 		return false;
 	buf->error = -EINVAL;	/* only used if we fail.. */
-	if (reclen > ctx->count)
+	if (reclen > ctx->count) {
+		buf->need = reclen;
 		return false;
+	}
 	d_ino = ino;
 	if (sizeof(d_ino) < sizeof(ino) && d_ino != ino) {
 		buf->error = -EOVERFLOW;
@@ -379,8 +444,10 @@ static bool filldir64(struct dir_context *ctx, const char *name, int namlen,
 	if (unlikely(buf->error))
 		return false;
 	buf->error = -EINVAL;	/* only used if we fail.. */
-	if (reclen > ctx->count)
+	if (reclen > ctx->count) {
+		buf->need = reclen;
 		return false;
+	}
 
 	dirent = buf->curr;
 	prev = buf->prev;
@@ -522,8 +589,10 @@ static bool compat_filldir(struct dir_context *ctx, const char *name, int namlen
 	if (unlikely(buf->error))
 		return false;
 	buf->error = -EINVAL;	/* only used if we fail.. */
-	if (reclen > ctx->count)
+	if (reclen > ctx->count) {
+		buf->need = reclen;
 		return false;
+	}
 	d_ino = ino;
 	if (sizeof(d_ino) < sizeof(ino) && d_ino != ino) {
 		buf->error = -EOVERFLOW;
