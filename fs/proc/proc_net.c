@@ -341,13 +341,15 @@ static int proc_tgid_net_readdir(struct file *file, struct dir_context *ctx)
 	ret = -EINVAL;
 	net = get_proc_task_net(file_inode(file));
 	if (net != NULL) {
-		ret = proc_readdir_de(file, ctx, net->proc_net);
+		ctx->eof = proc_readdir_de(file, ctx, net->proc_net);
+		ret = 0;
 		put_net(net);
 	}
 	return ret;
 }
 
 const struct file_operations proc_net_operations = {
+	.fop_flags	= FOP_DIR_EOF,
 	.llseek		= generic_file_llseek,
 	.read		= generic_read_dir,
 	.iterate_shared	= proc_tgid_net_readdir,

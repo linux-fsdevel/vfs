@@ -301,12 +301,23 @@ int proc_readdir_de(struct file *file, struct dir_context *ctx,
 	for (;;) {
 		if (!de) {
 			read_unlock(&proc_subdir_lock);
-			return 0;
+			return 1;
 		}
 		if (!i)
 			break;
 		de = pde_subdir_next(de);
 		i--;
+	}
+
+	/* An actor that doesn't sleep is fine under proc_subdir_lock. */
+	if (ctx->atomic) {
+		while (de && dir_emit(ctx, de->name, de->namelen,
+				      de->low_ino, de->mode >> 12)) {
+			ctx->pos++;
+			de = pde_subdir_next(de);
+		}
+		read_unlock(&proc_subdir_lock);
+		return !de;
 	}
 
 	do {
@@ -330,13 +341,8 @@ int proc_readdir_de(struct file *file, struct dir_context *ctx,
 
 int proc_readdir(struct file *file, struct dir_context *ctx)
 {
-	struct inode *inode = file_inode(file);
-	struct proc_fs_info *fs_info = proc_sb_info(inode->i_sb);
-
-	if (fs_info->pidonly == PROC_PIDONLY_ON)
-		return 1;
-
-	return proc_readdir_de(file, ctx, PDE(inode));
+	ctx->eof = proc_readdir_de(file, ctx, PDE(file_inode(file)));
+	return 0;
 }
 
 /*
@@ -345,6 +351,7 @@ int proc_readdir(struct file *file, struct dir_context *ctx)
  * the /proc directory.
  */
 static const struct file_operations proc_dir_operations = {
+	.fop_flags		= FOP_DIR_EOF,
 	.llseek			= generic_file_llseek,
 	.read			= generic_read_dir,
 	.iterate_shared		= proc_readdir,
