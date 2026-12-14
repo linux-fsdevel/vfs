@@ -978,10 +978,6 @@ s64 __ntfs_cluster_free(struct ntfs_inode *ni, const s64 start_vcn, s64 count,
 		total_freed += to_free;
 	}
 	ntfs_inc_free_clusters(vol, real_freed);
-	if (likely(!is_rollback)) {
-		up_write(&vol->lcnbmp_lock);
-		memalloc_nofs_restore(memalloc_flags);
-	}
 
 	WARN_ON(count > 0);
 
@@ -990,8 +986,11 @@ s64 __ntfs_cluster_free(struct ntfs_inode *ni, const s64 start_vcn, s64 count,
 		u32 gran = bdev_discard_granularity(vol->sb->s_bdev);
 
 		rl = ntfs_attr_find_vcn_nolock(ni, start_vcn, ctx);
-		if (IS_ERR(rl))
+		if (IS_ERR(rl)) {
+			up_write(&vol->lcnbmp_lock);
+			memalloc_nofs_restore(memalloc_flags);
 			return real_freed;
+		}
 		rl_off = start_vcn - rl->vcn;
 		while (rl->length && total_discarded < total_freed) {
 			s64 to_discard = rl->length - rl_off;
@@ -1020,6 +1019,10 @@ s64 __ntfs_cluster_free(struct ntfs_inode *ni, const s64 start_vcn, s64 count,
 			++rl;
 			rl_off = 0;
 		}
+	}
+	if (likely(!is_rollback)) {
+		up_write(&vol->lcnbmp_lock);
+		memalloc_nofs_restore(memalloc_flags);
 	}
 
 	/* We are done.  Return the number of actually freed clusters. */
