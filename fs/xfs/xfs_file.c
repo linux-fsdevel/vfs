@@ -718,11 +718,11 @@ xfs_file_dio_write_aligned(
 	/*
 	 * O_APPEND moves the position and the file size limits shorten the
 	 * write, so only now is the range final.  If it is not block aligned,
-	 * this is the wrong path for it.  Return -EAGAIN to
+	 * this is the wrong path for it.  For a blocking write, return 0 to
 	 * xfs_file_dio_write(), which picks the path.
 	 */
 	if ((iocb->ki_pos | iov_iter_count(from)) & ip->i_mount->m_blockmask) {
-		ret = -EAGAIN;
+		ret = (iocb->ki_flags & IOCB_NOWAIT) ? -EAGAIN : 0;
 		goto out_unlock;
 	}
 
@@ -859,7 +859,7 @@ out_unlock:
  * sub-block dios to the same block successfully.
  *
  * Optimistically submit the I/O using the shared lock first, but use the
- * IOMAP_DIO_OVERWRITE_ONLY flag to tell the lower layers to return -EAGAIN
+ * IOMAP_DIO_OVERWRITE_ONLY flag to tell the lower layers to reject the I/O
  * if block allocation or partial block zeroing would be required.  In that case
  * we try again with the exclusive lock.
  */
@@ -926,11 +926,10 @@ retry_exclusive:
 
 	/*
 	 * Retry unaligned I/O with exclusive blocking semantics if the DIO
-	 * layer rejected it for mapping or locking reasons. If we are doing
-	 * nonblocking user I/O, propagate the error.
+	 * layer rejected it without writing anything.  Nonblocking user I/O
+	 * fails with -EAGAIN instead.
 	 */
-	if (ret == -EAGAIN && !(iocb->ki_flags & IOCB_NOWAIT)) {
-		ASSERT(flags & IOMAP_DIO_OVERWRITE_ONLY);
+	if (!ret && (flags & IOMAP_DIO_OVERWRITE_ONLY)) {
 		xfs_iunlock(ip, iolock);
 		goto retry_exclusive;
 	}
@@ -969,8 +968,8 @@ xfs_file_dio_write(
 	/*
 	 * O_APPEND and the file size limits can still change the range, in
 	 * xfs_file_write_checks().  So a range that is block aligned here may
-	 * not stay so, and the write then comes back with -EAGAIN.  If we are
-	 * doing nonblocking user I/O, propagate the error.
+	 * not stay so, and the write then comes back with nothing written.
+	 * Nonblocking user I/O fails with -EAGAIN instead.
 	 */
 	if (!((iocb->ki_pos | count) & ip->i_mount->m_blockmask)) {
 		if (xfs_is_zoned_inode(ip))
@@ -979,7 +978,7 @@ xfs_file_dio_write(
 			ret = xfs_file_dio_write_aligned(ip, iocb, from,
 					&xfs_direct_write_iomap_next,
 					&xfs_dio_write_ops, NULL);
-		if (ret != -EAGAIN || (iocb->ki_flags & IOCB_NOWAIT))
+		if (ret)
 			return ret;
 	}
 
