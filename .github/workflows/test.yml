@@ -1,0 +1,23 @@
+name: fsdevel-selftests
+
+on:
+  pull_request:
+  push:
+    branches:
+      - '**'
+      - '!vfs.all'
+      - '!vfs.base'
+      - '!vfs.fixes'
+      - '!pw/**'
+
+concurrency:
+  group: ci-test-${{ github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  # The CI itself lives in vfs-test. sync-vfs replaces c38928d83eacc2933acc52023f78317d36c6b550 with the vfs-test commit it
+  # copied this workflow from.
+  vfs:
+    uses: linux-fsdevel/vfs-test/.github/workflows/vfs-ci.yml@c38928d83eacc2933acc52023f78317d36c6b550
+    with:
+      vfs_test_ref: c38928d83eacc2933acc52023f78317d36c6b550
