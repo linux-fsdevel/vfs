@@ -54,7 +54,9 @@ static int fsverity_read_merkle_tree(struct inode *inode,
 		struct page *page;
 		const void *virt;
 
+		filemap_invalidate_lock_shared(inode->i_mapping);
 		page = vops->read_merkle_tree_page(inode, index);
+		filemap_invalidate_unlock_shared(inode->i_mapping);
 		if (IS_ERR(page)) {
 			err = PTR_ERR(page);
 			fsverity_err(inode,
