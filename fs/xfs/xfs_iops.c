@@ -1398,6 +1398,15 @@ xfs_inode_should_enable_dax(
 	return false;
 }
 
+static bool
+xfs_inode_should_enable_verity(
+	struct xfs_inode *ip)
+{
+	if (ip->i_diflags2 & XFS_DIFLAG2_VERITY)
+		return true;
+	return false;
+}
+
 void
 xfs_diflags_to_iflags(
 	struct xfs_inode	*ip,
@@ -1420,9 +1429,11 @@ xfs_diflags_to_iflags(
 	if (xflags & FS_XFLAG_NOATIME)
 		flags |= S_NOATIME;
 	if (init) {
-		mask |= S_DAX;
+		mask |= (S_DAX | S_VERITY);
 		if (xfs_inode_should_enable_dax(ip))
 			flags |= S_DAX;
+		if (xfs_inode_should_enable_verity(ip))
+			flags |= S_VERITY;
 	}
 
 	/*

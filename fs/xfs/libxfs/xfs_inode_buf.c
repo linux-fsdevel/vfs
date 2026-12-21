@@ -587,6 +587,60 @@ xfs_dinode_verify_metadir(
 	return NULL;
 }
 
+static xfs_failaddr_t
+xfs_dinode_verify_verity(
+	struct xfs_mount	*mp,
+	xfs_ino_t		ino,
+	struct xfs_dinode	*dip,
+	uint16_t		mode,
+	uint16_t		flags,
+	uint64_t		flags2)
+{
+	uint64_t		di_size;
+
+	if (!(flags2 & XFS_DIFLAG2_VERITY))
+		return NULL;
+
+	if (!xfs_has_verity(mp))
+		return __this_address;
+
+	if (!S_ISREG(mode))
+		return __this_address;
+
+	/*
+	 * fsverity is only allowed on user regular files, exlude
+	 * metadata inodes
+	 *
+	 * Pre-metadir filesystems do not mark quota and rt metadata
+	 * inodes with XFS_DIFLAG2_METADATA, so reject them by inumber.
+	 */
+	if (flags2 & XFS_DIFLAG2_METADATA)
+		return __this_address;
+	if (xfs_is_sb_inum(mp, ino))
+		return __this_address;
+
+	di_size = be64_to_cpu(dip->di_size);
+	if (di_size > XFS_FSVERITY_MAX_DI_SIZE)
+		return __this_address;
+
+	/*
+	 * fs-verity stores the Merkle tree past EOF, so it cannot
+	 * coexist with a realtime allocation unit larger than a single
+	 * filesystem block. This is because we remove any unwritten
+	 * extents beyond EOF for fs-verity inodes. The realtime inode
+	 * with larger extents could have EOF in the middle of the
+	 * extent. Enabling fsverity on such inode could lead to removal
+	 * of data before EOF.
+	 */
+	if ((flags & XFS_DIFLAG_REALTIME) && mp->m_sb.sb_rextsize > 1)
+		return __this_address;
+
+	if (xfs_has_zoned(mp) && (flags & XFS_DIFLAG_REALTIME))
+		return __this_address;
+
+	return NULL;
+}
+
 xfs_failaddr_t
 xfs_dinode_verify(
 	struct xfs_mount	*mp,
@@ -757,6 +811,10 @@ xfs_dinode_verify(
 	if ((flags2 & XFS_DIFLAG2_REFLINK) && (flags & XFS_DIFLAG_REALTIME) &&
 	    !xfs_has_rtreflink(mp))
 		return __this_address;
+
+	fa = xfs_dinode_verify_verity(mp, ino, dip, mode, flags, flags2);
+	if (fa)
+		return fa;
 
 	if (xfs_has_zoned(mp) &&
 	    dip->di_metatype == cpu_to_be16(XFS_METAFILE_RTRMAP)) {
