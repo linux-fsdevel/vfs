@@ -155,10 +155,11 @@ with the file, then mark the file as a verity file.  This ioctl may
 take a long time to execute on large files, and it is interruptible by
 fatal signals.  The inode lock is held for the duration, so other
 operations on the file that need it (e.g. chmod, chown, unlink, and
-direct I/O reads) will wait until the ioctl finishes.  This includes a
-concurrent FS_IOC_ENABLE_VERITY on the same file, which waits and then
-fails with EEXIST if the first one succeeded.  (Older kernels instead
-fail immediately with EBUSY in this case.)
+direct I/O reads) will wait until the ioctl finishes.  A concurrent
+FS_IOC_ENABLE_VERITY on the same file usually fails immediately with
+EBUSY.  However, if it races with the start or end of the first one,
+it can instead wait and then fail with EEXIST if the first one
+succeeded.  Callers should be prepared to handle either error.
 
 FS_IOC_ENABLE_VERITY checks for write access to the inode.  However,
 it must be executed on an O_RDONLY file descriptor and no processes
@@ -177,6 +178,7 @@ FS_IOC_ENABLE_VERITY can fail with the following errors:
 - ``EACCES``: the process does not have write access to the file
 - ``EBADF``: the file descriptor is not open for reading
 - ``EBADMSG``: the builtin signature is malformed
+- ``EBUSY``: this ioctl is already running on the file
 - ``EEXIST``: the file already has verity enabled
 - ``EFAULT``: the caller provided inaccessible memory
 - ``EFBIG``: the file is too large to enable verity on
