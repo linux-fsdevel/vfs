@@ -181,6 +181,7 @@ xfs-y				+= $(addprefix scrub/, \
 				   dir.o \
 				   dirtree.o \
 				   fscounters.o \
+				   fsverity.o \
 				   health.o \
 				   ialloc.o \
 				   inode.o \
