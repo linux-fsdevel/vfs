@@ -14,6 +14,7 @@
 #include "xfs_iomap.h"
 #include "xfs_pnfs.h"
 #include <linux/exportfs_block.h>
+#include <linux/fsverity.h>
 
 /*
  * Ensure that we do not have any outstanding pNFS layouts that can be used by
@@ -169,6 +170,15 @@ xfs_fs_map_blocks(
 		goto out_unlock;
 
 	/*
+	 * Don't hand out layouts for fs-verity files.  Clients doing I/O
+	 * directly to the block device would bypass fs-verity.  A concurrent
+	 * enable holds the IOLOCK for write until the Merkle tree has been
+	 * built, so by the time we get here S_VERITY reflects the final state.
+	 */
+	if (fsverity_active(inode))
+		goto out_unlock;
+
+	/*
 	 * The pNFS block layout spec actually supports reflink like
 	 * functionality, but the Linux pNFS server doesn't implement it yet.
 	 * This flag is set under the IOLOCK as well.
@@ -321,6 +331,18 @@ xfs_fs_commit_blocks(
 	loff_t			size;
 
 	xfs_ilock(ip, XFS_IOLOCK_EXCL);
+
+	/*
+	 * Layouts are never handed out for fs-verity files, but one granted
+	 * before enablement started can still be committed.  Don't let it
+	 * change the size or the block mappings of a verity file.  A
+	 * concurrent enable holds the IOLOCK for write until the Merkle tree
+	 * has been built, so S_VERITY reflects the final state here.
+	 */
+	if (fsverity_active(inode)) {
+		error = -ENXIO;
+		goto out_drop_iolock;
+	}
 
 	size = i_size_read(inode);
 	if (new_size > size) {

@@ -49,6 +49,7 @@
 
 #include <linux/mount.h>
 #include <linux/fileattr.h>
+#include <linux/fsverity.h>
 
 /* Return 0 on success or positive error */
 int
@@ -748,6 +749,40 @@ xfs_ioctl_setattr_check_projid(
 	return 0;
 }
 
+static int
+xfs_ioctl_setattr_check_verity(
+	struct xfs_inode	*ip,
+	struct file_kattr	*fa)
+{
+	struct xfs_mount	*mp = ip->i_mount;
+
+	if (!(IS_VERITY(VFS_IC(ip)) || (ip->i_diflags2 & XFS_DIFLAG2_VERITY)))
+		return 0;
+
+	if (fa->fsx_xflags & FS_XFLAG_DAX &&
+	    !(ip->i_diflags2 & XFS_DIFLAG2_DAX))
+		return -EINVAL;
+
+	if ((fa->fsx_xflags & FS_XFLAG_EXTSIZE) &&
+	    !(ip->i_diflags & XFS_DIFLAG_EXTSIZE))
+		return -EINVAL;
+
+	if (XFS_B_TO_FSB(mp, fa->fsx_extsize) != ip->i_extsize)
+		return -EINVAL;
+
+	if ((fa->fsx_xflags & FS_XFLAG_COWEXTSIZE) &&
+	    !(ip->i_diflags2 & XFS_DIFLAG2_COWEXTSIZE))
+		return -EINVAL;
+
+	if (XFS_B_TO_FSB(mp, fa->fsx_cowextsize) != ip->i_cowextsize)
+		return -EINVAL;
+
+	if ((fa->fsx_xflags & FS_XFLAG_REALTIME) != XFS_IS_REALTIME_INODE(ip))
+		return -EINVAL;
+
+	return 0;
+}
+
 int
 xfs_fileattr_set(
 	const struct mnt_idmap	*idmap,
@@ -786,6 +821,10 @@ xfs_fileattr_set(
 	}
 
 	error = xfs_ioctl_setattr_check_projid(ip, fa);
+	if (error)
+		return error;
+
+	error = xfs_ioctl_setattr_check_verity(ip, fa);
 	if (error)
 		return error;
 

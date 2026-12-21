@@ -2038,15 +2038,6 @@ struct xfs_acl {
 #define SGI_ACL_DEFAULT_SIZE	(sizeof(SGI_ACL_DEFAULT)-1)
 
 /*
- * fs-verity stores the Merkle tree in the data fork past EOF, so the file data
- * blocks and the tree blocks share the inode's xfs_fileoff_t address space.
- * Cap a verity file at half of the addressable file-offset range (in filesystem
- * blocks) so the Merkle tree always fits in the other half.
- */
-#define XFS_FSVERITY_LARGEST_FILE_FSB(mp) \
-	(XFS_B_TO_FSBT((mp), MAX_LFS_FILESIZE) >> 1)
-
-/*
  * Largest di_size, in bytes, that an fs-verity inode can have on disk.
  *
  * fs-verity stores the Merkle tree and descriptor in the data fork past EOF,
