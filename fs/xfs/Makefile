@@ -228,6 +228,7 @@ xfs-y				+= $(addprefix scrub/, \
 				   dirtree_repair.o \
 				   findparent.o \
 				   fscounters_repair.o \
+				   fsverity_repair.o \
 				   ialloc_repair.o \
 				   inode_repair.o \
 				   newbt.o \

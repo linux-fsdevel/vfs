@@ -1702,8 +1702,11 @@ xrep_dinode_problems(
  * detect, so we don't check them all that rigorously.
  */
 
-/* Make sure block and extent counts are ok. */
-STATIC int
+/*
+ * Make sure block and extent counts are ok.  The caller must hold the ILOCK
+ * and must have joined the inode to the scrub transaction.
+ */
+int
 xrep_inode_blockcounts(
 	struct xfs_scrub	*sc)
 {

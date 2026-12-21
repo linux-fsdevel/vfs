@@ -142,6 +142,16 @@ xchk_setup_fsverity(
 	if (xfs_inode_has_bigrtalloc(sc->ip))
 		resblks = XFS_DIOSTRAT_SPACE_RES(sc->mp, 0);
 
+	/*
+	 * Repair will free the Merkle tree, so invalidate those pages first or
+	 * they would sit over a hole
+	 */
+	if (xchk_could_repair(sc)) {
+		error = xrep_setup_fsverity(sc);
+		if (error)
+			return error;
+	}
+
 	error = xchk_trans_alloc(sc, resblks);
 	if (error)
 		return error;
@@ -220,10 +230,12 @@ xchk_fsverity(
 		}
 
 		/*
-		 * There is no fsverity metadata to check, so tell userspace
-		 * that this file has nothing to scrub.
+		 * Not verity: report clean after a repair removed the
+		 * metadata, or to clear a stale health flag.
 		 */
-		return -ENOENT;
+		if (!(sc->flags & XREP_ALREADY_FIXED) &&
+		    !xfs_inode_has_sickness(sc->ip, XFS_SICK_INO_FSVERITY))
+			return -ENOENT;
 	}
 
 	/* There is no orphaned fsverity metadata left to remove. */
