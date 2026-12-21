@@ -92,14 +92,19 @@ EXPORT_SYMBOL_GPL(fsverity_fill_zerohash);
 int fsverity_pagecache_read(struct inode *inode, void *buf, size_t count,
 			  loff_t pos)
 {
+	struct address_space *mapping = inode->i_mapping;
+	int err = 0;
+
+	filemap_invalidate_lock_shared(mapping);
 	while (count) {
 		struct folio *folio;
 		size_t n;
 
-		folio = read_mapping_folio(inode->i_mapping, pos >> PAGE_SHIFT,
-					 NULL);
-		if (IS_ERR(folio))
-			return PTR_ERR(folio);
+		folio = read_mapping_folio(mapping, pos >> PAGE_SHIFT, NULL);
+		if (IS_ERR(folio)) {
+			err = PTR_ERR(folio);
+			break;
+		}
 
 		n = memcpy_from_file_folio(buf, folio, pos, count);
 		folio_put(folio);
@@ -108,6 +113,7 @@ int fsverity_pagecache_read(struct inode *inode, void *buf, size_t count,
 		pos += n;
 		count -= n;
 	}
-	return 0;
+	filemap_invalidate_unlock_shared(mapping);
+	return err;
 }
 EXPORT_SYMBOL_GPL(fsverity_pagecache_read);

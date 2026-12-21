@@ -37,6 +37,8 @@
 #include "xfs_errortag.h"
 #include "xfs_error.h"
 
+#include <linux/fsverity.h>
+
 /*
  * Copy on Write of Shared Blocks
  *
@@ -1711,6 +1713,18 @@ xfs_reflink_remap_prep(
 
 	/* Check file eligibility and prepare for block sharing. */
 	ret = -EINVAL;
+
+	/*
+	 * Don't modify the destination after verity has been enabled.  A
+	 * concurrent enable is serialized by the IOLOCKs taken above, so by
+	 * the time we get here S_VERITY reflects the final state.
+	 */
+	if (fsverity_active(inode_out) ||
+	    (dest->i_diflags2 & XFS_DIFLAG2_VERITY)) {
+		ret = -EPERM;
+		goto out_unlock;
+	}
+
 	/* Can't reflink between data and rt volumes */
 	if (XFS_IS_REALTIME_INODE(src) != XFS_IS_REALTIME_INODE(dest))
 		goto out_unlock;

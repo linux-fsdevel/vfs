@@ -981,11 +981,17 @@ static void test_immutable_dax_and_fileattr(struct kunit *test)
 						   EXT4_INLINE_DATA_FL,
 						   EXT4_INLINE_DATA_FL |
 						   EXT4_DAX_FL));
-	/* VERITY_IN_PROGRESS blocks enabling DAX_FL */
-	ext4_set_inode_state(reg_inode, EXT4_STATE_VERITY_IN_PROGRESS);
-	KUNIT_EXPECT_FALSE(test,
-			   ext4_dax_compatible_test(reg_inode, 0, EXT4_DAX_FL));
-	ext4_clear_inode_state(reg_inode, EXT4_STATE_VERITY_IN_PROGRESS);
+	/*
+	 * I_VERITY_BUILDING blocks enabling DAX_FL.  Without CONFIG_FS_VERITY,
+	 * fsverity_is_building() always returns false
+	 */
+	if (IS_ENABLED(CONFIG_FS_VERITY)) {
+		inode_state_set_raw(reg_inode, I_VERITY_BUILDING);
+		KUNIT_EXPECT_FALSE(test,
+				   ext4_dax_compatible_test(reg_inode, 0,
+							    EXT4_DAX_FL));
+		inode_state_clear_raw(reg_inode, I_VERITY_BUILDING);
+	}
 
 	/* ext4_fileattr_get: strips PROJINHERIT on reg file, keeps on dir */
 	rei->i_flags = EXT4_NOATIME_FL | EXT4_PROJINHERIT_FL | EXT4_RESERVED_FL;

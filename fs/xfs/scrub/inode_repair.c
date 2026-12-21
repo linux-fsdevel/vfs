@@ -90,6 +90,10 @@
  *   fork data is inconsistent.  It is necessary to run the bmapbtd or bmapbta
  *   repair functions to recover the space mapping.
  *
+ * - fsverity flags that cannot be valid are cleared and the inode is marked as
+ *   having orphaned fsverity metadata.  The fsverity scrub type frees that
+ *   metadata once the data fork is known to be intact.
+ *
  * - ACLs will not be recovered if the attr fork is zapped or the extended
  *   attribute structure itself requires salvaging.
  *
@@ -542,14 +546,15 @@ xrep_dinode_nlinks(
 /* Fix any conflicting flags that the verifiers complain about. */
 STATIC void
 xrep_dinode_flags(
-	struct xfs_scrub	*sc,
-	struct xfs_dinode	*dip,
-	bool			isrt)
+	struct xrep_inode	*ri,
+	struct xfs_dinode	*dip)
 {
+	struct xfs_scrub	*sc = ri->sc;
 	struct xfs_mount	*mp = sc->mp;
 	uint64_t		flags2 = be64_to_cpu(dip->di_flags2);
 	uint16_t		flags = be16_to_cpu(dip->di_flags);
 	uint16_t		mode = be16_to_cpu(dip->di_mode);
+	bool			isrt = ri->rt_extents > 0;
 
 	trace_xrep_dinode_flags(sc, dip);
 
@@ -587,6 +592,22 @@ xrep_dinode_flags(
 			flags2 &= ~XFS_DIFLAG2_METADATA;
 			dip->di_metatype = cpu_to_be16(XFS_METAFILE_UNKNOWN);
 		}
+	}
+
+	if (!xfs_has_verity(mp) || !S_ISREG(mode) ||
+	    (flags2 & XFS_DIFLAG2_METADATA) ||
+	    xfs_is_sb_inum(mp, sc->sm->sm_ino))
+		flags2 &= ~XFS_DIFLAG2_VERITY;
+
+	/*
+	 * The realtime flag cannot be cleared here because the file's data
+	 * is already stored on the realtime device, so the fsverity flag
+	 * has to go.
+	 */
+	if ((flags & XFS_DIFLAG_REALTIME) && (flags2 & XFS_DIFLAG2_VERITY) &&
+	    (xfs_has_zoned(mp) || mp->m_sb.sb_rextsize > 1)) {
+		flags2 &= ~XFS_DIFLAG2_VERITY;
+		ri->ino_sick_mask |= XFS_SICK_INO_FSVERITY_ZAPPED;
 	}
 
 	dip->di_flags = cpu_to_be16(flags);
@@ -665,6 +686,18 @@ xrep_dinode_size(
 	case S_IFREG:
 		/* Regular files can't be larger than 2^63-1 bytes. */
 		dip->di_size = cpu_to_be64(size & ~(1ULL << 63));
+
+		/*
+		 * fsverity cannot store its metadata past an EOF this large,
+		 * but the size is valid for a regular file.  Clear the verity
+		 * flag so that iget can succeed, and let the fsverity scrubber
+		 * remove whatever metadata is left past EOF.
+		 */
+		if ((be64_to_cpu(dip->di_flags2) & XFS_DIFLAG2_VERITY) &&
+		    be64_to_cpu(dip->di_size) > XFS_FSVERITY_MAX_DI_SIZE) {
+			dip->di_flags2 &= cpu_to_be64(~XFS_DIFLAG2_VERITY);
+			ri->ino_sick_mask |= XFS_SICK_INO_FSVERITY_ZAPPED;
+		}
 		break;
 	case S_IFLNK:
 		/*
@@ -1621,7 +1654,7 @@ xrep_dinode_core(
 	if (iget_error)
 		goto write;
 	xrep_dinode_nlinks(dip);
-	xrep_dinode_flags(sc, dip, ri->rt_extents > 0);
+	xrep_dinode_flags(ri, dip);
 	xrep_dinode_size(ri, dip);
 	xrep_dinode_extsize_hints(sc, dip);
 	xrep_dinode_zap_forks(ri, dip);
@@ -1702,8 +1735,11 @@ xrep_dinode_problems(
  * detect, so we don't check them all that rigorously.
  */
 
-/* Make sure block and extent counts are ok. */
-STATIC int
+/*
+ * Make sure block and extent counts are ok.  The caller must hold the ILOCK
+ * and must have joined the inode to the scrub transaction.
+ */
+int
 xrep_inode_blockcounts(
 	struct xfs_scrub	*sc)
 {

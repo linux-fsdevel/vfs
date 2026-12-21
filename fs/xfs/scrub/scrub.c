@@ -488,6 +488,13 @@ static const struct xchk_meta_ops meta_scrub_ops[] = {
 		.has	= xfs_has_rtreflink,
 		.repair	= xrep_rtrefcountbt,
 	},
+	[XFS_SCRUB_TYPE_FSVERITY] = {	/* fsverity metadata */
+		.type	= ST_INODE,
+		.setup	= xchk_setup_fsverity,
+		.scrub	= xchk_fsverity,
+		.has	= xfs_has_verity,
+		.repair	= xrep_fsverity,
+	},
 };
 
 static int

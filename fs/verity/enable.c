@@ -239,17 +239,17 @@ static int enable_verity(struct file *filp,
 	}
 	desc->sig_size = cpu_to_le32(arg->sig_size);
 
-	desc->data_size = cpu_to_le64(inode->i_size);
-
-	/* Prepare the Merkle tree parameters */
-	err = fsverity_init_merkle_tree_params(&params, inode,
-					       arg->hash_algorithm,
-					       desc->log_blocksize,
-					       desc->salt, desc->salt_size);
-	if (err)
+	/*
+	 * Fail fast with -EBUSY if verity is already being enabled, instead of
+	 * blocking on the inode lock for the whole Merkle tree build.  This
+	 * check is racy, but that's fine: an enable that gets past it just
+	 * waits for the inode lock, then fails with -EEXIST if the other one
+	 * succeeded, or proceeds if it failed.
+	 */
+	if (fsverity_is_building(inode)) {
+		err = -EBUSY;
 		goto out;
-
-	trace_fsverity_enable(inode, &params);
+	}
 
 	/*
 	 * Hold the inode lock continuously from ->begin_enable_verity() through
@@ -257,7 +257,8 @@ static int enable_verity(struct file *filp,
 	 * excludes operations that deny_write_access() doesn't, i.e. ones that
 	 * take i_rwsem but don't need a writable fd, such as FS_IOC_SETFLAGS.
 	 * It's also required because ->write_merkle_tree_block() may do
-	 * buffered writes to the pagecache.
+	 * buffered writes to the pagecache. Set I_VERITY_BUILDING inode runtime
+	 * flag which will be cleared when enablement succeeded or rolled back.
 	 */
 	err = inode_lock_killable(inode);
 	if (err)
@@ -266,9 +267,31 @@ static int enable_verity(struct file *filp,
 		err = -EEXIST;
 		goto out_unlock;
 	}
+
+	/*
+	 * Sample the file size now that i_rwsem is held.  deny_write_access()
+	 * prevents writes through the pagecache, but it doesn't exclude every
+	 * operation that can change i_size.
+	 */
+	desc->data_size = cpu_to_le64(inode->i_size);
+
+	/* Prepare the Merkle tree parameters */
+	err = fsverity_init_merkle_tree_params(&params, inode,
+					       arg->hash_algorithm,
+					       desc->log_blocksize,
+					       desc->salt, desc->salt_size);
+	if (err)
+		goto out_unlock;
+
+	trace_fsverity_enable(inode, &params);
+
 	err = vops->begin_enable_verity(filp);
 	if (err)
 		goto out_unlock;
+
+	spin_lock(&inode->i_lock);
+	inode_state_set(inode, I_VERITY_BUILDING);
+	spin_unlock(&inode->i_lock);
 
 	/* Build the Merkle tree. */
 	BUILD_BUG_ON(sizeof(desc->root_hash) < FS_VERITY_MAX_DIGEST_SIZE);
@@ -309,6 +332,9 @@ static int enable_verity(struct file *filp,
 
 	/* Tell the filesystem to finish enabling verity on the file. */
 	err = vops->end_enable_verity(filp, desc, desc_size, params.tree_size);
+	spin_lock(&inode->i_lock);
+	inode_state_clear(inode, I_VERITY_BUILDING);
+	spin_unlock(&inode->i_lock);
 	if (err) {
 		fsverity_err(inode, "%ps() failed with err %d",
 			     vops->end_enable_verity, err);
@@ -336,6 +362,9 @@ out:
 rollback:
 	(void)vops->end_enable_verity(filp, NULL, 0, params.tree_size);
 out_unlock:
+	spin_lock(&inode->i_lock);
+	inode_state_clear(inode, I_VERITY_BUILDING);
+	spin_unlock(&inode->i_lock);
 	inode_unlock(inode);
 	goto out;
 }

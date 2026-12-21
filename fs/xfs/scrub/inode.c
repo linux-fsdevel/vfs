@@ -388,6 +388,34 @@ xchk_inode_flags2(
 	if ((flags2 & XFS_DIFLAG2_NREXT64) && !xfs_has_large_extent_counts(mp))
 		goto bad;
 
+	/* no verity iflag without the filesystem feature or on non-files */
+	if ((flags2 & XFS_DIFLAG2_VERITY) &&
+	    (!xfs_has_verity(mp) || !S_ISREG(mode)))
+		goto bad;
+
+	/* no verity iflag on metadata or internal inodes */
+	if ((flags2 & XFS_DIFLAG2_VERITY) &&
+	    ((flags2 & XFS_DIFLAG2_METADATA) || xfs_is_sb_inum(mp, ino)))
+		goto bad;
+
+	/*
+	 * Verity and DAX do not mix.  We cannot tell from the dinode alone
+	 * which flag is the valid one, so warn here and let the fsverity
+	 * scrub type resolve the conflict after it validates the verity
+	 * metadata.
+	 */
+	if ((flags2 & XFS_DIFLAG2_VERITY) && (flags2 & XFS_DIFLAG2_DAX))
+		xchk_ino_set_warning(sc, ino);
+
+	/*
+	 * no verity iflag on realtime files that cannot support it, i.e.
+	 * zoned files and files with a realtime allocation unit larger
+	 * than a filesystem block
+	 */
+	if ((flags2 & XFS_DIFLAG2_VERITY) && (flags & XFS_DIFLAG_REALTIME) &&
+	    (xfs_has_zoned(mp) || mp->m_sb.sb_rextsize > 1))
+		goto bad;
+
 	return;
 bad:
 	xchk_ino_set_corrupt(sc, ino);
