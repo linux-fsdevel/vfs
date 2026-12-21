@@ -239,18 +239,6 @@ static int enable_verity(struct file *filp,
 	}
 	desc->sig_size = cpu_to_le32(arg->sig_size);
 
-	desc->data_size = cpu_to_le64(inode->i_size);
-
-	/* Prepare the Merkle tree parameters */
-	err = fsverity_init_merkle_tree_params(&params, inode,
-					       arg->hash_algorithm,
-					       desc->log_blocksize,
-					       desc->salt, desc->salt_size);
-	if (err)
-		goto out;
-
-	trace_fsverity_enable(inode, &params);
-
 	/*
 	 * Fail fast with -EBUSY if verity is already being enabled, instead of
 	 * blocking on the inode lock for the whole Merkle tree build.  This
@@ -279,6 +267,24 @@ static int enable_verity(struct file *filp,
 		err = -EEXIST;
 		goto out_unlock;
 	}
+
+	/*
+	 * Sample the file size now that i_rwsem is held.  deny_write_access()
+	 * prevents writes through the pagecache, but it doesn't exclude every
+	 * operation that can change i_size.
+	 */
+	desc->data_size = cpu_to_le64(inode->i_size);
+
+	/* Prepare the Merkle tree parameters */
+	err = fsverity_init_merkle_tree_params(&params, inode,
+					       arg->hash_algorithm,
+					       desc->log_blocksize,
+					       desc->salt, desc->salt_size);
+	if (err)
+		goto out_unlock;
+
+	trace_fsverity_enable(inode, &params);
+
 	err = vops->begin_enable_verity(filp);
 	if (err)
 		goto out_unlock;
