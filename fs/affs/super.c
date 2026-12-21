@@ -432,41 +432,45 @@ got_root:
 	 * when reading. As long as they aren't supported, writing is
 	 * not recommended.
 	 */
-	if ((chksum == FS_DCFFS || chksum == MUFS_DCFFS || chksum == FS_DCOFS
-	     || chksum == MUFS_DCOFS) && !sb_rdonly(sb)) {
-		pr_notice("Dircache FS - mounting %s read only\n", sb->s_id);
-		sb->s_flags |= SB_RDONLY;
+	if (chksum == FS_DCFFS || chksum == MUFS_DCFFS || chksum == FS_DCOFS ||
+	    chksum == MUFS_DCOFS) {
+		affs_set_opt(sbi->s_type_flags, SF_DIRCACHE);
+		if (!sb_rdonly(sb)) {
+			pr_notice("Dircache FS - mounting %s read only\n",
+				  sb->s_id);
+			sb->s_flags |= SB_RDONLY;
+		}
 	}
 	switch (chksum) {
 	case MUFS_FS:
 	case MUFS_INTLFFS:
 	case MUFS_DCFFS:
-		affs_set_opt(sbi->s_flags, SF_MUFS);
+		affs_set_opt(sbi->s_type_flags, SF_MUFS);
 		fallthrough;
 	case FS_INTLFFS:
 	case FS_DCFFS:
-		affs_set_opt(sbi->s_flags, SF_INTL);
+		affs_set_opt(sbi->s_type_flags, SF_INTL);
 		break;
 	case MUFS_FFS:
-		affs_set_opt(sbi->s_flags, SF_MUFS);
+		affs_set_opt(sbi->s_type_flags, SF_MUFS);
 		break;
 	case FS_FFS:
 		break;
 	case MUFS_OFS:
-		affs_set_opt(sbi->s_flags, SF_MUFS);
+		affs_set_opt(sbi->s_type_flags, SF_MUFS);
 		fallthrough;
 	case FS_OFS:
-		affs_set_opt(sbi->s_flags, SF_OFS);
+		affs_set_opt(sbi->s_type_flags, SF_OFS);
 		sb->s_flags |= SB_NOEXEC;
 		break;
 	case MUFS_DCOFS:
 	case MUFS_INTLOFS:
-		affs_set_opt(sbi->s_flags, SF_MUFS);
+		affs_set_opt(sbi->s_type_flags, SF_MUFS);
 		fallthrough;
 	case FS_DCOFS:
 	case FS_INTLOFS:
-		affs_set_opt(sbi->s_flags, SF_INTL);
-		affs_set_opt(sbi->s_flags, SF_OFS);
+		affs_set_opt(sbi->s_type_flags, SF_INTL);
+		affs_set_opt(sbi->s_type_flags, SF_OFS);
 		sb->s_flags |= SB_NOEXEC;
 		break;
 	default:
@@ -474,6 +478,7 @@ got_root:
 		       sb->s_id, chksum);
 		return -EINVAL;
 	}
+	sbi->s_flags |= sbi->s_type_flags;
 
 	if (affs_test_opt(ctx->mount_flags, SF_VERBOSE)) {
 		u8 len = AFFS_ROOT_TAIL(sb, root_bh)->disk_name[0];
@@ -531,9 +536,10 @@ static int affs_reconfigure(struct fs_context *fc)
 
 	/*
 	 * NB: Historically, only mount_flags, mode, uid, gic, prefix,
-	 * and volume are accepted during remount.
+	 * and volume are accepted during remount.  The flags that
+	 * affs_fill_super() set from the file system type stay.
 	 */
-	sbi->s_flags = ctx->mount_flags;
+	sbi->s_flags = ctx->mount_flags | sbi->s_type_flags;
 	sbi->s_mode  = ctx->mode;
 	sbi->s_uid   = ctx->uid;
 	sbi->s_gid   = ctx->gid;
@@ -546,6 +552,12 @@ static int affs_reconfigure(struct fs_context *fc)
 	}
 	memcpy(sbi->s_volume, ctx->volume, 32);
 	spin_unlock(&sbi->symlink_lock);
+
+	if (affs_test_opt(sbi->s_type_flags, SF_DIRCACHE) &&
+	    !(fc->sb_flags & SB_RDONLY)) {
+		pr_notice("Dircache FS - leaving %s read only\n", sb->s_id);
+		fc->sb_flags |= SB_RDONLY;
+	}
 
 	if ((bool)(fc->sb_flags & SB_RDONLY) == sb_rdonly(sb))
 		return 0;
