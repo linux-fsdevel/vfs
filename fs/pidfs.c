@@ -801,10 +801,8 @@ void pidfs_exit(struct task_struct *tsk)
 	struct cgroup *cgrp;
 #endif
 
-	might_sleep();
-
 	/* Synchronize with pidfs_register_pid(). */
-	scoped_guard(spinlock_irq, &pid->wait_pidfd.lock) {
+	scoped_guard(spinlock_irqsave, &pid->wait_pidfd.lock) {
 		attr = pid->attr;
 		if (!attr) {
 			/*
