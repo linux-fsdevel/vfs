@@ -711,6 +711,8 @@ static void forget_original_parent(struct task_struct *father,
 					struct list_head *dead)
 {
 	struct task_struct *p, *t, *reaper;
+	struct wait_locks wl = { };
+	unsigned int nr;
 
 	if (unlikely(!list_empty(&father->ptraced)))
 		exit_ptrace(father, dead);
@@ -721,8 +723,13 @@ static void forget_original_parent(struct task_struct *father,
 		return;
 
 	reaper = find_new_reaper(father, reaper);
+	wait_lock_sig(&wl, father->signal);
+	wait_lock_sig(&wl, reaper->signal);
+	nr = wl.nr;
 	list_for_each_entry(p, &father->children, sibling) {
 		for_each_thread(p, t) {
+			/* a tracer looks at ->real_parent as well */
+			wait_lock_sig(&wl, t->parent->signal);
 			RCU_INIT_POINTER(t->real_parent, reaper);
 			BUG_ON((!t->ptrace) != (rcu_access_pointer(t->parent) == father));
 			if (likely(!t->ptrace))
@@ -731,15 +738,20 @@ static void forget_original_parent(struct task_struct *father,
 				group_send_sig_info(t->pdeath_signal,
 						    SEND_SIG_NOINFO, t,
 						    PIDTYPE_TGID);
+			wait_unlock_to(&wl, nr);
 		}
 		/*
 		 * If this is a threaded reparent there is no need to
 		 * notify anyone anything has happened.
 		 */
-		if (!same_thread_group(reaper, father))
+		if (!same_thread_group(reaper, father)) {
+			wait_lock_sig(&wl, p->parent->signal);
 			reparent_leader(father, p, dead);
+			wait_unlock_to(&wl, nr);
+		}
 	}
 	list_splice_tail_init(&father->children, &reaper->children);
+	wait_unlock(&wl);
 }
 
 /*
