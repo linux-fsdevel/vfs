@@ -743,6 +743,7 @@ static void exit_notify(struct task_struct *tsk, int group_dead)
 {
 	bool autoreap;
 	struct task_struct *p, *n;
+	struct wait_locks wl = { };
 	LIST_HEAD(dead);
 
 	write_lock_irq(&tasklist_lock);
@@ -751,6 +752,9 @@ static void exit_notify(struct task_struct *tsk, int group_dead)
 	if (group_dead)
 		kill_orphaned_pgrp(tsk->group_leader, NULL);
 
+	/* a waiter doesn't see an untraced sub-thread go */
+	if (thread_group_leader(tsk) || tsk->ptrace)
+		wait_lock_task(&wl, tsk);
 	tsk->exit_state = EXIT_ZOMBIE;
 
 	if (unlikely(tsk->ptrace)) {
@@ -770,6 +774,7 @@ static void exit_notify(struct task_struct *tsk, int group_dead)
 		tsk->exit_state = EXIT_DEAD;
 		list_add(&tsk->ptrace_entry, &dead);
 	}
+	wait_unlock(&wl);
 
 	/* mt-exec, de_thread() is waiting for group leader */
 	if (unlikely(tsk->signal->notify_count < 0))
