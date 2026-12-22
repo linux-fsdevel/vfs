@@ -1707,6 +1707,22 @@ out:
 	return ret;
 }
 
+static enum d_walk_ret select_collect_rmdir(void *_data, struct dentry *dentry)
+{
+	struct select_data *data = _data;
+
+	/*
+	 * A lookup can still hold a negative child after dropping the
+	 * directory's i_rwsem. Caching it on the last dput() would pin
+	 * the removed directory and delay IN_DELETE_SELF until reclaim.
+	 */
+	if (dentry->d_parent == data->start && d_is_negative(dentry) &&
+	    dentry->d_lockref.count > 0)
+		dentry->d_flags |= DCACHE_DONTCACHE;
+
+	return select_collect(_data, dentry);
+}
+
 static enum d_walk_ret select_collect_umount(void *_data, struct dentry *dentry)
 {
 	if (dentry->d_flags & DCACHE_PERSISTENT) {
@@ -1754,11 +1770,12 @@ out:
 /**
  * shrink_dcache_tree - prune dcache
  * @parent: parent of entries to prune
- * @for_umount: true if we want to unpin the persistent ones
+ * @collect: callback to select dentries on the first pass
  *
  * Prune the dcache to remove unused children of the parent dentry.
  */
-static void shrink_dcache_tree(struct dentry *parent, bool for_umount)
+static void shrink_dcache_tree(struct dentry *parent,
+			       enum d_walk_ret (*collect)(void *, struct dentry *))
 {
 	for (;;) {
 		struct completion_list wait;
@@ -1766,8 +1783,7 @@ static void shrink_dcache_tree(struct dentry *parent, bool for_umount)
 		struct select_data data = { .start = parent };
 
 		INIT_LIST_HEAD(&data.dispose);
-		d_walk(parent, &data,
-			for_umount ? select_collect_umount : select_collect);
+		d_walk(parent, &data, collect);
 
 		if (!list_empty(&data.dispose)) {
 			shrink_dentry_list(&data.dispose);
@@ -1812,9 +1828,14 @@ static void shrink_dcache_tree(struct dentry *parent, bool for_umount)
 
 void shrink_dcache_parent(struct dentry *parent)
 {
-	shrink_dcache_tree(parent, false);
+	shrink_dcache_tree(parent, select_collect);
 }
 EXPORT_SYMBOL(shrink_dcache_parent);
+
+void shrink_dcache_for_rmdir(struct dentry *parent)
+{
+	shrink_dcache_tree(parent, select_collect_rmdir);
+}
 
 static enum d_walk_ret umount_check(void *_data, struct dentry *dentry)
 {
@@ -1840,7 +1861,7 @@ static enum d_walk_ret umount_check(void *_data, struct dentry *dentry)
 
 static void do_one_tree(struct dentry *dentry)
 {
-	shrink_dcache_tree(dentry, true);
+	shrink_dcache_tree(dentry, select_collect_umount);
 	d_walk(dentry, dentry, umount_check);
 	spin_lock(&dentry->d_lock);
 	__d_drop(dentry);
