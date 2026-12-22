@@ -647,6 +647,9 @@ static long pidfd_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 #endif
 		break;
 	case PIDFD_GET_MNT_NAMESPACE:
+		/* Not in any mount namespace, fail like /proc/PID/ns/mnt. */
+		if (!nsp->mnt_ns)
+			return ERR_PTR(-ENOENT);
 		if (!ns_ref_get(nsp->mnt_ns))
 			break;
 		ns_common = to_ns_common(nsp->mnt_ns);
