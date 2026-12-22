@@ -129,6 +129,7 @@ late_initcall(kernel_exit_sysfs_init);
  */
 struct release_task_post {
 	struct pid *pids[PIDTYPE_MAX];
+	struct pid *thread_pid;
 };
 
 static void __unhash_process(struct release_task_post *post, struct task_struct *p,
@@ -240,38 +241,30 @@ void __weak release_thread(struct task_struct *dead_task)
 {
 }
 
-void release_task(struct task_struct *p)
+/*
+ * The part of release_task() that needs tasklist_lock. Returns the leader if
+ * that must be released as well.
+ */
+static struct task_struct *release_task_locked(struct release_task_post *post,
+					       struct task_struct *p)
 {
-	struct release_task_post post;
+	struct task_struct *leader = p->group_leader;
 	struct wait_locks wl = { };
-	struct task_struct *leader;
-	struct pid *thread_pid;
 	int zap_leader;
-repeat:
-	memset(&post, 0, sizeof(post));
-
-	/* don't need to get the RCU readlock here - the process is dead and
-	 * can't be modifying its own credentials. */
-	dec_rlimit_ucounts(task_ucounts(p), UCOUNT_RLIMIT_NPROC, 1);
-
-	pidfs_exit(p);
-	cgroup_task_release(p);
 
 	/*
 	 * Pin @thread_pid before __unhash_process() clears it. The last
 	 * PIDTYPE detach can otherwise free it before proc_flush_pid().
 	 */
-	thread_pid = get_pid(task_pid(p));
+	post->thread_pid = get_pid(task_pid(p));
 
-	write_lock_irq(&tasklist_lock);
-	leader = p->group_leader;
 	/* a waiter only sees an untraced sub-thread through a zombie leader */
 	if (thread_group_leader(p) || p->ptrace)
 		wait_lock_task(&wl, p);
 	if (leader != p && leader->exit_state == EXIT_ZOMBIE)
 		wait_lock_task(&wl, leader);
 	ptrace_release_task(p);
-	__exit_signal(&post, p);
+	__exit_signal(post, p);
 
 	/*
 	 * If we are the last non-leader member of the thread
@@ -295,13 +288,19 @@ repeat:
 	}
 
 	wait_unlock(&wl);
-	write_unlock_irq(&tasklist_lock);
-	proc_flush_pid(thread_pid);
-	put_pid(thread_pid);
+	return zap_leader ? leader : NULL;
+}
+
+/* The part of release_task() that's done after tasklist_lock is dropped */
+static void release_task_unlocked(struct release_task_post *post,
+				  struct task_struct *p)
+{
+	proc_flush_pid(post->thread_pid);
+	put_pid(post->thread_pid);
 	exit_cred_namespaces(p);
 	add_device_randomness(&p->se.sum_exec_runtime,
 			      sizeof(p->se.sum_exec_runtime));
-	free_pids(post.pids);
+	free_pids(post->pids);
 	release_thread(p);
 	/*
 	 * This task was already removed from the process/thread/pid lists and
@@ -315,9 +314,29 @@ repeat:
 		flush_sigqueue(&p->signal->shared_pending);
 
 	put_task_struct_rcu_user(p);
+}
+
+void release_task(struct task_struct *p)
+{
+	struct release_task_post post;
+	struct task_struct *leader;
+repeat:
+	memset(&post, 0, sizeof(post));
+
+	/* don't need to get the RCU readlock here - the process is dead and
+	 * can't be modifying its own credentials. */
+	dec_rlimit_ucounts(task_ucounts(p), UCOUNT_RLIMIT_NPROC, 1);
+
+	pidfs_exit(p);
+	cgroup_task_release(p);
+
+	write_lock_irq(&tasklist_lock);
+	leader = release_task_locked(&post, p);
+	write_unlock_irq(&tasklist_lock);
+	release_task_unlocked(&post, p);
 
 	p = leader;
-	if (unlikely(zap_leader))
+	if (unlikely(p))
 		goto repeat;
 }
 
