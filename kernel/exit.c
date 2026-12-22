@@ -243,6 +243,7 @@ void __weak release_thread(struct task_struct *dead_task)
 void release_task(struct task_struct *p)
 {
 	struct release_task_post post;
+	struct wait_locks wl = { };
 	struct task_struct *leader;
 	struct pid *thread_pid;
 	int zap_leader;
@@ -263,6 +264,12 @@ repeat:
 	thread_pid = get_pid(task_pid(p));
 
 	write_lock_irq(&tasklist_lock);
+	leader = p->group_leader;
+	/* a waiter only sees an untraced sub-thread through a zombie leader */
+	if (thread_group_leader(p) || p->ptrace)
+		wait_lock_task(&wl, p);
+	if (leader != p && leader->exit_state == EXIT_ZOMBIE)
+		wait_lock_task(&wl, leader);
 	ptrace_release_task(p);
 	__exit_signal(&post, p);
 
@@ -272,7 +279,6 @@ repeat:
 	 * group leader's parent process. (if it wants notification.)
 	 */
 	zap_leader = 0;
-	leader = p->group_leader;
 	if (leader != p && thread_group_empty(leader)
 			&& leader->exit_state == EXIT_ZOMBIE) {
 		/* for pidfs_exit() and do_notify_parent() */
@@ -288,6 +294,7 @@ repeat:
 			leader->exit_state = EXIT_DEAD;
 	}
 
+	wait_unlock(&wl);
 	write_unlock_irq(&tasklist_lock);
 	proc_flush_pid(thread_pid);
 	put_pid(thread_pid);
