@@ -1069,6 +1069,7 @@ killed:
 static int unshare_sighand(struct task_struct *me)
 {
 	struct sighand_struct *oldsighand = me->sighand;
+	struct wait_locks wl = { };
 
 	if (refcount_read(&oldsighand->count) != 1) {
 		struct sighand_struct *newsighand;
@@ -1083,11 +1084,14 @@ static int unshare_sighand(struct task_struct *me)
 		refcount_set(&newsighand->count, 1);
 
 		write_lock_irq(&tasklist_lock);
+		/* a waiter takes the siglock of a child or a tracee */
+		wait_lock_task(&wl, me);
 		spin_lock(&oldsighand->siglock);
 		memcpy(newsighand->action, oldsighand->action,
 		       sizeof(newsighand->action));
 		rcu_assign_pointer(me->sighand, newsighand);
 		spin_unlock(&oldsighand->siglock);
+		wait_unlock(&wl);
 		write_unlock_irq(&tasklist_lock);
 
 		__cleanup_sighand(oldsighand);
