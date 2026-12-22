@@ -780,7 +780,8 @@ static void forget_original_parent(struct task_struct *father,
 static void exit_notify(struct task_struct *tsk, int group_dead)
 {
 	bool autoreap;
-	struct task_struct *p, *n;
+	struct task_struct *p, *n, *leader = NULL;
+	struct release_task_post post = { };
 	struct wait_locks wl = { };
 	LIST_HEAD(dead);
 
@@ -808,16 +809,28 @@ static void exit_notify(struct task_struct *tsk, int group_dead)
 		do_notify_pidfd(tsk);
 	}
 
-	if (autoreap) {
+	if (autoreap)
 		tsk->exit_state = EXIT_DEAD;
-		list_add(&tsk->ptrace_entry, &dead);
-	}
 	wait_unlock(&wl);
 
 	/* mt-exec, de_thread() is waiting for group leader */
 	if (unlikely(tsk->signal->notify_count < 0))
 		wake_up_process(tsk->signal->group_exec_task);
+
+	/* nobody will wait for us, don't drop the lock to take it again */
+	if (autoreap) {
+		pidfs_exit(tsk);
+		leader = release_task_locked(&post, tsk);
+	}
 	write_unlock_irq(&tasklist_lock);
+
+	if (autoreap) {
+		dec_rlimit_ucounts(task_ucounts(tsk), UCOUNT_RLIMIT_NPROC, 1);
+		cgroup_task_release(tsk);
+		release_task_unlocked(&post, tsk);
+		if (unlikely(leader))
+			release_task(leader);
+	}
 
 	list_for_each_entry_safe(p, n, &dead, ptrace_entry) {
 		list_del_init(&p->ptrace_entry);
