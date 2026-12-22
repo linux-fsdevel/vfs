@@ -5545,7 +5545,7 @@ int vfs_rmdir(const struct mnt_idmap *idmap, struct inode *dir,
 	if (error)
 		goto out;
 
-	shrink_dcache_parent(dentry);
+	shrink_dcache_for_rmdir(dentry);
 	dentry->d_inode->i_flags |= S_DEAD;
 	dont_mount(dentry);
 	detach_mounts(dentry);
@@ -6241,7 +6241,7 @@ int vfs_rename(struct renamedata *rd)
 
 	if (!(flags & RENAME_EXCHANGE) && target) {
 		if (is_dir) {
-			shrink_dcache_parent(new_dentry);
+			shrink_dcache_for_rmdir(new_dentry);
 			target->i_flags |= S_DEAD;
 		}
 		dont_mount(new_dentry);
