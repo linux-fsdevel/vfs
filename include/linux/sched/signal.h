@@ -100,6 +100,8 @@ struct signal_struct {
 	struct list_head	thread_head;
 
 	wait_queue_head_t	wait_chldexit;	/* for wait4() */
+	/* held to change the children and tracees of this process */
+	spinlock_t		wait_lock;
 
 	/* current thread group signal load-balancing target: */
 	struct task_struct	*curr_target;
@@ -738,6 +740,48 @@ static inline struct pid *task_session(struct task_struct *task)
 static inline int get_nr_threads(struct task_struct *task)
 {
 	return task->signal->nr_threads;
+}
+
+/*
+ * Whatever changes what a waiter looks at in a child or a tracee is done with
+ * signal->wait_lock held, for the process of the parent and of the tracer.
+ * It nests inside of tasklist_lock, and outside of siglock.
+ */
+struct wait_locks {
+	struct signal_struct	*sig[4];
+	unsigned int		nr;
+};
+
+static inline void wait_lock_sig(struct wait_locks *wl,
+				 struct signal_struct *sig)
+{
+	unsigned int i;
+
+	for (i = 0; i < wl->nr; i++)
+		if (wl->sig[i] == sig)
+			return;
+	if (WARN_ON_ONCE(wl->nr == ARRAY_SIZE(wl->sig)))
+		return;
+	spin_lock_nested(&sig->wait_lock, wl->nr);
+	wl->sig[wl->nr++] = sig;
+}
+
+static inline void wait_lock_task(struct wait_locks *wl, struct task_struct *p)
+{
+	wait_lock_sig(wl, p->real_parent->signal);
+	wait_lock_sig(wl, p->parent->signal);
+}
+
+/* drop all but the first @nr */
+static inline void wait_unlock_to(struct wait_locks *wl, unsigned int nr)
+{
+	while (wl->nr > nr)
+		spin_unlock(&wl->sig[--wl->nr]->wait_lock);
+}
+
+static inline void wait_unlock(struct wait_locks *wl)
+{
+	wait_unlock_to(wl, 0);
 }
 
 static inline bool thread_group_leader(struct task_struct *p)

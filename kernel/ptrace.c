@@ -479,14 +479,19 @@ static int ptrace_attach(struct task_struct *task, long request,
 		}
 
 		scoped_guard (write_lock_irq, &tasklist_lock) {
+			struct wait_locks wl = { };
+
 			if (unlikely(task->exit_state))
 				return -EPERM;
 			if (task->ptrace)
 				return -EPERM;
 
+			wait_lock_sig(&wl, current->signal);
+			wait_lock_sig(&wl, task->real_parent->signal);
 			task->ptrace = flags;
 			ptrace_link(task, current);
 			ptrace_set_stopped(task, seize);
+			wait_unlock(&wl);
 		}
 	}
 
@@ -523,8 +528,12 @@ static int ptrace_traceme(void)
 		 * pretend ->real_parent untraces us right after return.
 		 */
 		if (!ret && !(current->real_parent->flags & PF_EXITING)) {
+			struct wait_locks wl = { };
+
+			wait_lock_task(&wl, current);
 			current->ptrace = PT_PTRACED;
 			ptrace_link(current, current->real_parent);
+			wait_unlock(&wl);
 		}
 	}
 	write_unlock_irq(&tasklist_lock);
@@ -588,6 +597,8 @@ static bool __ptrace_detach(struct task_struct *tracer, struct task_struct *p)
 
 static int ptrace_detach(struct task_struct *child, unsigned int data)
 {
+	struct wait_locks wl = { };
+
 	if (!valid_signal(data))
 		return -EIO;
 
@@ -601,11 +612,13 @@ static int ptrace_detach(struct task_struct *child, unsigned int data)
 	 */
 	WARN_ON(!child->ptrace || child->exit_state);
 	/*
-	 * tasklist_lock avoids the race with wait_task_stopped(), see
+	 * ->wait_lock avoids the race with wait_task_stopped(), see
 	 * the comment in ptrace_resume().
 	 */
+	wait_lock_task(&wl, child);
 	child->exit_code = data;
 	__ptrace_detach(current, child);
+	wait_unlock(&wl);
 	write_unlock_irq(&tasklist_lock);
 
 	proc_ptrace_connector(child, PTRACE_DETACH);
@@ -622,11 +635,15 @@ void exit_ptrace(struct task_struct *tracer, struct list_head *dead)
 	struct task_struct *p, *n;
 
 	list_for_each_entry_safe(p, n, &tracer->ptraced, ptrace_entry) {
+		struct wait_locks wl = { };
+
 		if (unlikely(p->ptrace & PT_EXITKILL))
 			send_sig_info(SIGKILL, SEND_SIG_PRIV, p);
 
+		wait_lock_task(&wl, p);
 		if (__ptrace_detach(tracer, p))
 			list_add(&p->ptrace_entry, dead);
+		wait_unlock(&wl);
 	}
 }
 

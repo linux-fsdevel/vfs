@@ -1759,6 +1759,7 @@ static int copy_signal(u64 clone_flags, struct task_struct *tsk)
 	tsk->thread_node = (struct list_head)LIST_HEAD_INIT(sig->thread_head);
 
 	init_waitqueue_head(&sig->wait_chldexit);
+	spin_lock_init(&sig->wait_lock);
 	sig->curr_target = tsk;
 	init_sigpending(&sig->shared_pending);
 	INIT_HLIST_HEAD(&sig->multiprocess);
@@ -2020,6 +2021,7 @@ __latent_entropy struct task_struct *copy_process(
 	struct task_struct *p;
 	struct multiprocess_signals delayed;
 	struct file *pidfile = NULL;
+	struct wait_locks wl = { };
 	const u64 clone_flags = args->flags;
 	struct nsproxy *nsp = current->nsproxy;
 
@@ -2484,6 +2486,11 @@ __latent_entropy struct task_struct *copy_process(
 
 	sched_core_fork(p);
 
+	/* a new child for the parent, maybe a new tracee for the tracer */
+	if (thread_group_leader(p))
+		wait_lock_sig(&wl, p->real_parent->signal);
+	if (unlikely(current->ptrace))
+		wait_lock_sig(&wl, current->parent->signal);
 	spin_lock(&current->sighand->siglock);
 
 	rv_task_fork(p);
@@ -2569,6 +2576,7 @@ __latent_entropy struct task_struct *copy_process(
 		attach_pid(p, PIDTYPE_PID);
 		nr_threads++;
 	}
+	wait_unlock(&wl);
 	total_forks++;
 	hlist_del_init(&delayed.node);
 	spin_unlock(&current->sighand->siglock);
@@ -2597,6 +2605,7 @@ __latent_entropy struct task_struct *copy_process(
 bad_fork_core_free:
 	sched_core_free(p);
 	spin_unlock(&current->sighand->siglock);
+	wait_unlock(&wl);
 	write_unlock_irq(&tasklist_lock);
 bad_fork_cancel_cgroup:
 	cgroup_cancel_fork(p, args);

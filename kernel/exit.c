@@ -129,6 +129,7 @@ late_initcall(kernel_exit_sysfs_init);
  */
 struct release_task_post {
 	struct pid *pids[PIDTYPE_MAX];
+	struct pid *thread_pid;
 };
 
 static void __unhash_process(struct release_task_post *post, struct task_struct *p,
@@ -240,31 +241,30 @@ void __weak release_thread(struct task_struct *dead_task)
 {
 }
 
-void release_task(struct task_struct *p)
+/*
+ * The part of release_task() that needs tasklist_lock. Returns the leader if
+ * that must be released as well.
+ */
+static struct task_struct *release_task_locked(struct release_task_post *post,
+					       struct task_struct *p)
 {
-	struct release_task_post post;
-	struct task_struct *leader;
-	struct pid *thread_pid;
+	struct task_struct *leader = p->group_leader;
+	struct wait_locks wl = { };
 	int zap_leader;
-repeat:
-	memset(&post, 0, sizeof(post));
-
-	/* don't need to get the RCU readlock here - the process is dead and
-	 * can't be modifying its own credentials. */
-	dec_rlimit_ucounts(task_ucounts(p), UCOUNT_RLIMIT_NPROC, 1);
-
-	pidfs_exit(p);
-	cgroup_task_release(p);
 
 	/*
 	 * Pin @thread_pid before __unhash_process() clears it. The last
 	 * PIDTYPE detach can otherwise free it before proc_flush_pid().
 	 */
-	thread_pid = get_pid(task_pid(p));
+	post->thread_pid = get_pid(task_pid(p));
 
-	write_lock_irq(&tasklist_lock);
+	/* a waiter only sees an untraced sub-thread through a zombie leader */
+	if (thread_group_leader(p) || p->ptrace)
+		wait_lock_task(&wl, p);
+	if (leader != p && leader->exit_state == EXIT_ZOMBIE)
+		wait_lock_task(&wl, leader);
 	ptrace_release_task(p);
-	__exit_signal(&post, p);
+	__exit_signal(post, p);
 
 	/*
 	 * If we are the last non-leader member of the thread
@@ -272,7 +272,6 @@ repeat:
 	 * group leader's parent process. (if it wants notification.)
 	 */
 	zap_leader = 0;
-	leader = p->group_leader;
 	if (leader != p && thread_group_empty(leader)
 			&& leader->exit_state == EXIT_ZOMBIE) {
 		/* for pidfs_exit() and do_notify_parent() */
@@ -288,13 +287,20 @@ repeat:
 			leader->exit_state = EXIT_DEAD;
 	}
 
-	write_unlock_irq(&tasklist_lock);
-	proc_flush_pid(thread_pid);
-	put_pid(thread_pid);
+	wait_unlock(&wl);
+	return zap_leader ? leader : NULL;
+}
+
+/* The part of release_task() that's done after tasklist_lock is dropped */
+static void release_task_unlocked(struct release_task_post *post,
+				  struct task_struct *p)
+{
+	proc_flush_pid(post->thread_pid);
+	put_pid(post->thread_pid);
 	exit_cred_namespaces(p);
 	add_device_randomness(&p->se.sum_exec_runtime,
 			      sizeof(p->se.sum_exec_runtime));
-	free_pids(post.pids);
+	free_pids(post->pids);
 	release_thread(p);
 	/*
 	 * This task was already removed from the process/thread/pid lists and
@@ -308,9 +314,29 @@ repeat:
 		flush_sigqueue(&p->signal->shared_pending);
 
 	put_task_struct_rcu_user(p);
+}
+
+void release_task(struct task_struct *p)
+{
+	struct release_task_post post;
+	struct task_struct *leader;
+repeat:
+	memset(&post, 0, sizeof(post));
+
+	/* don't need to get the RCU readlock here - the process is dead and
+	 * can't be modifying its own credentials. */
+	dec_rlimit_ucounts(task_ucounts(p), UCOUNT_RLIMIT_NPROC, 1);
+
+	pidfs_exit(p);
+	cgroup_task_release(p);
+
+	write_lock_irq(&tasklist_lock);
+	leader = release_task_locked(&post, p);
+	write_unlock_irq(&tasklist_lock);
+	release_task_unlocked(&post, p);
 
 	p = leader;
-	if (unlikely(zap_leader))
+	if (unlikely(p))
 		goto repeat;
 }
 
@@ -704,6 +730,8 @@ static void forget_original_parent(struct task_struct *father,
 					struct list_head *dead)
 {
 	struct task_struct *p, *t, *reaper;
+	struct wait_locks wl = { };
+	unsigned int nr;
 
 	if (unlikely(!list_empty(&father->ptraced)))
 		exit_ptrace(father, dead);
@@ -714,8 +742,13 @@ static void forget_original_parent(struct task_struct *father,
 		return;
 
 	reaper = find_new_reaper(father, reaper);
+	wait_lock_sig(&wl, father->signal);
+	wait_lock_sig(&wl, reaper->signal);
+	nr = wl.nr;
 	list_for_each_entry(p, &father->children, sibling) {
 		for_each_thread(p, t) {
+			/* a tracer looks at ->real_parent as well */
+			wait_lock_sig(&wl, t->parent->signal);
 			RCU_INIT_POINTER(t->real_parent, reaper);
 			BUG_ON((!t->ptrace) != (rcu_access_pointer(t->parent) == father));
 			if (likely(!t->ptrace))
@@ -724,15 +757,20 @@ static void forget_original_parent(struct task_struct *father,
 				group_send_sig_info(t->pdeath_signal,
 						    SEND_SIG_NOINFO, t,
 						    PIDTYPE_TGID);
+			wait_unlock_to(&wl, nr);
 		}
 		/*
 		 * If this is a threaded reparent there is no need to
 		 * notify anyone anything has happened.
 		 */
-		if (!same_thread_group(reaper, father))
+		if (!same_thread_group(reaper, father)) {
+			wait_lock_sig(&wl, p->parent->signal);
 			reparent_leader(father, p, dead);
+			wait_unlock_to(&wl, nr);
+		}
 	}
 	list_splice_tail_init(&father->children, &reaper->children);
+	wait_unlock(&wl);
 }
 
 /*
@@ -742,7 +780,9 @@ static void forget_original_parent(struct task_struct *father,
 static void exit_notify(struct task_struct *tsk, int group_dead)
 {
 	bool autoreap;
-	struct task_struct *p, *n;
+	struct task_struct *p, *n, *leader = NULL;
+	struct release_task_post post = { };
+	struct wait_locks wl = { };
 	LIST_HEAD(dead);
 
 	write_lock_irq(&tasklist_lock);
@@ -751,6 +791,9 @@ static void exit_notify(struct task_struct *tsk, int group_dead)
 	if (group_dead)
 		kill_orphaned_pgrp(tsk->group_leader, NULL);
 
+	/* a waiter doesn't see an untraced sub-thread go */
+	if (thread_group_leader(tsk) || tsk->ptrace)
+		wait_lock_task(&wl, tsk);
 	tsk->exit_state = EXIT_ZOMBIE;
 
 	if (unlikely(tsk->ptrace)) {
@@ -766,15 +809,28 @@ static void exit_notify(struct task_struct *tsk, int group_dead)
 		do_notify_pidfd(tsk);
 	}
 
-	if (autoreap) {
+	if (autoreap)
 		tsk->exit_state = EXIT_DEAD;
-		list_add(&tsk->ptrace_entry, &dead);
-	}
+	wait_unlock(&wl);
 
 	/* mt-exec, de_thread() is waiting for group leader */
 	if (unlikely(tsk->signal->notify_count < 0))
 		wake_up_process(tsk->signal->group_exec_task);
+
+	/* nobody will wait for us, don't drop the lock to take it again */
+	if (autoreap) {
+		pidfs_exit(tsk);
+		leader = release_task_locked(&post, tsk);
+	}
 	write_unlock_irq(&tasklist_lock);
+
+	if (autoreap) {
+		dec_rlimit_ucounts(task_ucounts(tsk), UCOUNT_RLIMIT_NPROC, 1);
+		cgroup_task_release(tsk);
+		release_task_unlocked(&post, tsk);
+		if (unlikely(leader))
+			release_task(leader);
+	}
 
 	list_for_each_entry_safe(p, n, &dead, ptrace_entry) {
 		list_del_init(&p->ptrace_entry);
@@ -1136,6 +1192,24 @@ SYSCALL_DEFINE1(exit_group, int, error_code)
 	return 0;
 }
 
+/*
+ * A waiter holds ->wait_lock of its process, that keeps its children and
+ * tracees as they are. RCU is for looking up a task by pid and for walking
+ * the threads. Interrupts are off as ->wait_lock nests inside of
+ * tasklist_lock, which is taken from interrupts.
+ */
+static void do_wait_lock(void)
+{
+	rcu_read_lock();
+	spin_lock_irq(&current->signal->wait_lock);
+}
+
+static void do_wait_unlock(void)
+{
+	spin_unlock_irq(&current->signal->wait_lock);
+	rcu_read_unlock();
+}
+
 static int eligible_pid(struct wait_opts *wo, struct task_struct *p)
 {
 	return	wo->wo_type == PIDTYPE_MAX ||
@@ -1171,7 +1245,7 @@ eligible_child(struct wait_opts *wo, bool ptrace, struct task_struct *p)
 
 /*
  * Handle sys_wait4 work for one task in state EXIT_ZOMBIE.  We hold
- * read_lock(&tasklist_lock) on entry.  If we return zero, we still hold
+ * ->wait_lock on entry.  If we return zero, we still hold
  * the lock and this task is uninteresting.  If we return nonzero, we have
  * released the lock and the system call should return.
  */
@@ -1189,7 +1263,7 @@ static int wait_task_zombie(struct wait_opts *wo, struct task_struct *p)
 		status = (p->signal->flags & SIGNAL_GROUP_EXIT)
 			? p->signal->group_exit_code : p->exit_code;
 		get_task_struct(p);
-		read_unlock(&tasklist_lock);
+		do_wait_unlock();
 		sched_annotate_sleep();
 		if (wo->wo_rusage)
 			getrusage(p, RUSAGE_BOTH, wo->wo_rusage);
@@ -1206,7 +1280,7 @@ static int wait_task_zombie(struct wait_opts *wo, struct task_struct *p)
 	/*
 	 * We own this thread, nobody else can reap it.
 	 */
-	read_unlock(&tasklist_lock);
+	do_wait_unlock();
 	sched_annotate_sleep();
 
 	/*
@@ -1270,7 +1344,10 @@ static int wait_task_zombie(struct wait_opts *wo, struct task_struct *p)
 	wo->wo_stat = status;
 
 	if (state == EXIT_TRACE) {
+		struct wait_locks wl = { };
+
 		write_lock_irq(&tasklist_lock);
+		wait_lock_task(&wl, p);
 		/* We dropped tasklist, ptracer could die and untrace */
 		ptrace_unlink(p);
 
@@ -1279,6 +1356,7 @@ static int wait_task_zombie(struct wait_opts *wo, struct task_struct *p)
 		if (do_notify_parent(p, p->exit_signal))
 			state = EXIT_DEAD;
 		p->exit_state = state;
+		wait_unlock(&wl);
 		write_unlock_irq(&tasklist_lock);
 	}
 	if (state == EXIT_DEAD)
@@ -1322,13 +1400,13 @@ static int *task_stopped_code(struct task_struct *p, bool ptrace)
  * Handle sys_wait4() work for %p in state %TASK_STOPPED or %TASK_TRACED.
  *
  * CONTEXT:
- * read_lock(&tasklist_lock), which is released if return value is
+ * ->wait_lock, which is released if return value is
  * non-zero.  Also, grabs and releases @p->sighand->siglock.
  *
  * RETURNS:
  * 0 if wait condition didn't exist and search for other wait conditions
  * should continue.  Non-zero return, -errno on failure and @p's pid on
- * success, implies that tasklist_lock is released and wait condition
+ * success, implies that ->wait_lock is released and wait condition
  * search should terminate.
  */
 static int wait_task_stopped(struct wait_opts *wo,
@@ -1349,7 +1427,7 @@ static int wait_task_stopped(struct wait_opts *wo,
 		return 0;
 
 	exit_code = 0;
-	spin_lock_irq(&p->sighand->siglock);
+	spin_lock(&p->sighand->siglock);
 
 	p_code = task_stopped_code(p, ptrace);
 	if (unlikely(!p_code))
@@ -1364,7 +1442,7 @@ static int wait_task_stopped(struct wait_opts *wo,
 
 	uid = from_kuid_munged(current_user_ns(), task_uid(p));
 unlock_sig:
-	spin_unlock_irq(&p->sighand->siglock);
+	spin_unlock(&p->sighand->siglock);
 	if (!exit_code)
 		return 0;
 
@@ -1372,13 +1450,13 @@ unlock_sig:
 	 * Now we are pretty sure this task is interesting.
 	 * Make sure it doesn't get reaped out from under us while we
 	 * give up the lock and then examine it below.  We don't want to
-	 * keep holding onto the tasklist_lock while we call getrusage and
+	 * keep holding onto ->wait_lock while we call getrusage and
 	 * possibly take page faults for user memory.
 	 */
 	get_task_struct(p);
 	pid = task_pid_vnr(p);
 	why = ptrace ? CLD_TRAPPED : CLD_STOPPED;
-	read_unlock(&tasklist_lock);
+	do_wait_unlock();
 	sched_annotate_sleep();
 	if (wo->wo_rusage)
 		getrusage(p, RUSAGE_BOTH, wo->wo_rusage);
@@ -1399,7 +1477,7 @@ unlock_sig:
 
 /*
  * Handle do_wait work for one task in a live, non-stopped state.
- * read_lock(&tasklist_lock) on entry.  If we return zero, we still hold
+ * ->wait_lock is held on entry.  If we return zero, we still hold
  * the lock and this task is uninteresting.  If we return nonzero, we have
  * released the lock and the system call should return.
  */
@@ -1415,20 +1493,20 @@ static int wait_task_continued(struct wait_opts *wo, struct task_struct *p)
 	if (!(p->signal->flags & SIGNAL_STOP_CONTINUED))
 		return 0;
 
-	spin_lock_irq(&p->sighand->siglock);
+	spin_lock(&p->sighand->siglock);
 	/* Re-check with the lock held.  */
 	if (!(p->signal->flags & SIGNAL_STOP_CONTINUED)) {
-		spin_unlock_irq(&p->sighand->siglock);
+		spin_unlock(&p->sighand->siglock);
 		return 0;
 	}
 	if (!unlikely(wo->wo_flags & WNOWAIT))
 		p->signal->flags &= ~SIGNAL_STOP_CONTINUED;
 	uid = from_kuid_munged(current_user_ns(), task_uid(p));
-	spin_unlock_irq(&p->sighand->siglock);
+	spin_unlock(&p->sighand->siglock);
 
 	pid = task_pid_vnr(p);
 	get_task_struct(p);
-	read_unlock(&tasklist_lock);
+	do_wait_unlock();
 	sched_annotate_sleep();
 	if (wo->wo_rusage)
 		getrusage(p, RUSAGE_BOTH, wo->wo_rusage);
@@ -1450,7 +1528,7 @@ static int wait_task_continued(struct wait_opts *wo, struct task_struct *p)
  * Consider @p for a wait by @parent.
  *
  * -ECHILD should be in ->notask_error before the first call.
- * Returns nonzero for a final return, when we have unlocked tasklist_lock.
+ * Returns nonzero for a final return, when we have dropped ->wait_lock.
  * Returns zero if the search for a child should continue;
  * then ->notask_error is 0 if @p is an eligible child,
  * or still -ECHILD.
@@ -1562,7 +1640,7 @@ static int wait_consider_task(struct wait_opts *wo, int ptrace,
  * Do the work of do_wait() for one thread in the group, @tsk.
  *
  * -ECHILD should be in ->notask_error before the first call.
- * Returns nonzero for a final return, when we have unlocked tasklist_lock.
+ * Returns nonzero for a final return, when we have dropped ->wait_lock.
  * Returns zero if the search for a child should continue; then
  * ->notask_error is 0 if there were any eligible children,
  * or still -ECHILD.
@@ -1680,7 +1758,7 @@ long __do_wait(struct wait_opts *wo)
 	   (!wo->wo_pid || !pid_has_task(wo->wo_pid, wo->wo_type)))
 		goto notask;
 
-	read_lock(&tasklist_lock);
+	do_wait_lock();
 
 	if (wo->wo_type == PIDTYPE_PID) {
 		retval = do_wait_pid(wo);
@@ -1702,7 +1780,7 @@ long __do_wait(struct wait_opts *wo)
 				break;
 		} while_each_thread(current, tsk);
 	}
-	read_unlock(&tasklist_lock);
+	do_wait_unlock();
 
 notask:
 	retval = wo->notask_error;

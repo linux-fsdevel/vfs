@@ -925,6 +925,7 @@ static int de_thread(struct task_struct *tsk)
 	struct signal_struct *sig = tsk->signal;
 	struct sighand_struct *oldsighand = tsk->sighand;
 	spinlock_t *lock = &oldsighand->siglock;
+	struct wait_locks wl = { };
 
 	if (thread_group_empty(tsk))
 		goto no_thread_group;
@@ -997,6 +998,8 @@ static int de_thread(struct task_struct *tsk)
 		tsk->start_boottime = leader->start_boottime;
 
 		BUG_ON(!same_thread_group(leader, tsk));
+		wait_lock_task(&wl, leader);
+		wait_lock_task(&wl, tsk);
 		/*
 		 * An exec() starts a new thread group with the
 		 * TGID of the previous thread group. Rehash the
@@ -1030,6 +1033,7 @@ static int de_thread(struct task_struct *tsk)
 		 */
 		if (unlikely(leader->ptrace))
 			__wake_up_parent(leader, leader->parent);
+		wait_unlock(&wl);
 		write_unlock_irq(&tasklist_lock);
 		cgroup_threadgroup_change_end(tsk);
 
@@ -1065,6 +1069,7 @@ killed:
 static int unshare_sighand(struct task_struct *me)
 {
 	struct sighand_struct *oldsighand = me->sighand;
+	struct wait_locks wl = { };
 
 	if (refcount_read(&oldsighand->count) != 1) {
 		struct sighand_struct *newsighand;
@@ -1079,11 +1084,14 @@ static int unshare_sighand(struct task_struct *me)
 		refcount_set(&newsighand->count, 1);
 
 		write_lock_irq(&tasklist_lock);
+		/* a waiter takes the siglock of a child or a tracee */
+		wait_lock_task(&wl, me);
 		spin_lock(&oldsighand->siglock);
 		memcpy(newsighand->action, oldsighand->action,
 		       sizeof(newsighand->action));
 		rcu_assign_pointer(me->sighand, newsighand);
 		spin_unlock(&oldsighand->siglock);
+		wait_unlock(&wl);
 		write_unlock_irq(&tasklist_lock);
 
 		__cleanup_sighand(oldsighand);
