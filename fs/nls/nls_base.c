@@ -124,10 +124,10 @@ static inline void put_utf16(wchar_t *s, unsigned c, enum utf16_endian endian)
 		*s = (wchar_t) c;
 		break;
 	case UTF16_LITTLE_ENDIAN:
-		*s = __cpu_to_le16(c);
+		*s = (__force wchar_t)cpu_to_le16(c);
 		break;
 	case UTF16_BIG_ENDIAN:
-		*s = __cpu_to_be16(c);
+		*s = (__force wchar_t)cpu_to_be16(c);
 		break;
 	}
 }
@@ -174,15 +174,15 @@ int utf8s_to_utf16s(const u8 *s, int inlen, enum utf16_endian endian,
 }
 EXPORT_SYMBOL(utf8s_to_utf16s);
 
-static inline unsigned long get_utf16(unsigned c, enum utf16_endian endian)
+static inline unsigned long get_utf16(wchar_t c, enum utf16_endian endian)
 {
 	switch (endian) {
 	default:
 		return c;
 	case UTF16_LITTLE_ENDIAN:
-		return __le16_to_cpu(c);
+		return le16_to_cpu((__force __le16)c);
 	case UTF16_BIG_ENDIAN:
-		return __be16_to_cpu(c);
+		return be16_to_cpu((__force __be16)c);
 	}
 }
 
