@@ -7,6 +7,7 @@
 
 #include <linux/slab.h>
 #include <linux/mount.h>
+#include <linux/sched/mm.h>
 #include <linux/xattr.h>
 #include <linux/file.h>
 #include <linux/namei.h>
@@ -35,6 +36,7 @@ struct cachefiles_object *cachefiles_alloc_object(struct fscache_cookie *cookie)
 	refcount_set(&object->ref, 1);
 
 	spin_lock_init(&object->lock);
+	mutex_init(&object->size_lock);
 	INIT_LIST_HEAD(&object->cache_link);
 	object->volume = volume;
 	object->debug_id = atomic_inc_return(&cachefiles_object_debug_id);
@@ -196,6 +198,9 @@ static bool cachefiles_shorten_object(struct cachefiles_object *object,
 		}
 	}
 
+	/* What was cut off isn't cached any more, even if the file grows. */
+	if (atomic64_read(&object->read_limit) > dio_size)
+		atomic64_set(&object->read_limit, dio_size);
 	object->object_size = new_size;
 	return true;
 }
@@ -211,9 +216,24 @@ static void cachefiles_resize_cookie(struct netfs_cache_resources *cres,
 	struct fscache_cookie *cookie = object->cookie;
 	const struct cred *saved_cred;
 	struct file *file = cachefiles_cres_file(cres);
-	uoff_t i_size = i_size_read(file_inode(file));
+	unsigned int nofs_flags;
+	uoff_t i_size;
 
 	_enter("%llu->%llu", object->object_size, new_size);
+
+	/* Writeback takes the mutex with folios under writeback, so reclaim must
+	 * not wait for these.
+	 */
+	nofs_flags = memalloc_nofs_save();
+	mutex_lock(&object->size_lock);
+
+	/* The file was replaced by an invalidation: it has no old data. */
+	if (file != READ_ONCE(object->file)) {
+		cookie->object_size = new_size;
+		goto out_unlock;
+	}
+
+	i_size = i_size_read(file_inode(file));
 
 	/* If the file shrank, we need to downsize the backing file and clear
 	 * the end of the final block.
@@ -227,7 +247,7 @@ static void cachefiles_resize_cookie(struct netfs_cache_resources *cres,
 		object->cookie->object_size = new_size;
 		if (new_size == 0)
 			object->content_info = CACHEFILES_CONTENT_NO_DATA;
-		return;
+		goto out_unlock;
 	}
 
 	/* The file is being expanded.  We don't need to do anything
@@ -237,6 +257,9 @@ static void cachefiles_resize_cookie(struct netfs_cache_resources *cres,
 out:
 	object->object_size = new_size;
 	cookie->object_size = new_size;
+out_unlock:
+	mutex_unlock(&object->size_lock);
+	memalloc_nofs_restore(nofs_flags);
 }
 
 /*
@@ -266,7 +289,8 @@ static void cachefiles_clean_up_object(struct cachefiles_object *object,
 {
 	struct file *file;
 
-	if (test_bit(FSCACHE_COOKIE_RETIRED, &object->cookie->flags)) {
+	if (test_bit(FSCACHE_COOKIE_RETIRED, &object->cookie->flags) ||
+	    test_bit(CACHEFILES_OBJECT_STALE, &object->flags)) {
 		if (!test_bit(CACHEFILES_OBJECT_USING_TMPFILE, &object->flags)) {
 			cachefiles_see_object(object, cachefiles_obj_see_clean_delete);
 			_debug("- inval object OBJ%x", object->debug_id);
@@ -345,15 +369,20 @@ static bool cachefiles_invalidate_cookie(struct fscache_cookie *cookie)
 
 	/* Substitute the VFS target */
 	_debug("sub");
+	mutex_lock(&object->size_lock);
 	spin_lock(&object->lock);
 
 	old_file = object->file;
 	object->file = new_file;
+	object->object_size = 0;
+	atomic64_set(&object->read_limit, 0);
 	object->content_info = CACHEFILES_CONTENT_NO_DATA;
+	clear_bit(CACHEFILES_OBJECT_UNCOLLECTED, &object->flags);
 	set_bit(CACHEFILES_OBJECT_USING_TMPFILE, &object->flags);
 	set_bit(FSCACHE_COOKIE_NEEDS_UPDATE, &object->cookie->flags);
 
 	spin_unlock(&object->lock);
+	mutex_unlock(&object->size_lock);
 	_debug("subbed");
 
 	/* Allow I/O to take place again */
@@ -378,6 +407,8 @@ static bool cachefiles_invalidate_cookie(struct fscache_cookie *cookie)
 	return true;
 
 failed:
+	/* Don't commit the old file with the state of the new data. */
+	set_bit(CACHEFILES_OBJECT_STALE, &object->flags);
 	_leave(" = f");
 	return false;
 }
