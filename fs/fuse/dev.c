@@ -194,21 +194,43 @@ unsigned int fuse_len_args(unsigned int numargs, struct fuse_arg *args)
 }
 EXPORT_SYMBOL_GPL(fuse_len_args);
 
-static u64 fuse_get_unique_locked(struct fuse_iqueue *fiq)
+/* Counter span of a per-CPU range: 2^16 ids, FUSE_REQ_ID_STEP apart */
+#define FUSE_UNIQUE_RANGE (FUSE_REQ_ID_STEP * BIT(16))
+
+static void fuse_refill_unique_cache(struct fuse_iqueue *fiq,
+				     struct fuse_unique_cache *cache)
 {
-	fiq->reqctr += FUSE_REQ_ID_STEP;
-	return fiq->reqctr;
+	struct fuse_chan *fch = container_of(fiq, struct fuse_chan, iq);
+
+	cache->next = atomic64_fetch_add(FUSE_UNIQUE_RANGE, &fiq->reqctr);
+	cache->end = cache->next + FUSE_UNIQUE_RANGE;
+	trace_fuse_unique_refill(fch, cache->next);
 }
 
+/*
+ * Return the next unique id from this CPU's cached range, which is
+ * refilled on demand from the global pool as CPUs need ids.
+ *
+ * Task context only, so preempt_disable() keeps it CPU-private.
+ */
 u64 fuse_get_unique(struct fuse_iqueue *fiq)
 {
-	u64 ret;
+	struct fuse_unique_cache *cache;
+	u64 unique;
 
-	spin_lock(&fiq->lock);
-	ret = fuse_get_unique_locked(fiq);
-	spin_unlock(&fiq->lock);
+	/* alloc_percpu() failed at init, use the shared counter directly */
+	if (!fiq->ucache)
+		return atomic64_fetch_add(FUSE_REQ_ID_STEP, &fiq->reqctr);
 
-	return ret;
+	preempt_disable();
+	cache = this_cpu_ptr(fiq->ucache);
+	if (cache->next >= cache->end)
+		fuse_refill_unique_cache(fiq, cache);
+	unique = cache->next;
+	cache->next += FUSE_REQ_ID_STEP;
+	preempt_enable();
+
+	return unique;
 }
 EXPORT_SYMBOL_GPL(fuse_get_unique);
 
@@ -273,18 +295,8 @@ void fuse_dev_queue_interrupt(struct fuse_iqueue *fiq, struct fuse_req *req)
 	}
 }
 
-static inline void fuse_request_assign_unique_locked(struct fuse_iqueue *fiq,
-						     struct fuse_req *req)
-{
-	if (req->in.h.opcode != FUSE_NOTIFY_REPLY)
-		req->in.h.unique = fuse_get_unique_locked(fiq);
-
-	/* tracepoint captures in.h.unique and in.h.len */
-	trace_fuse_request_send(req);
-}
-
-inline void fuse_request_assign_unique(struct fuse_iqueue *fiq,
-				       struct fuse_req *req)
+void fuse_request_assign_unique(struct fuse_iqueue *fiq,
+				struct fuse_req *req)
 {
 	if (req->in.h.opcode != FUSE_NOTIFY_REPLY)
 		req->in.h.unique = fuse_get_unique(fiq);
@@ -300,7 +312,7 @@ static void fuse_dev_queue_req(struct fuse_iqueue *fiq, struct fuse_req *req)
 
 	spin_lock(&fiq->lock);
 	if (fiq->connected) {
-		fuse_request_assign_unique_locked(fiq, req);
+		fuse_request_assign_unique(fiq, req);
 		list_add_tail(&req->list, &fiq->pending);
 		fuse_dev_wake_and_unlock(fiq, sync);
 	} else {
@@ -327,6 +339,11 @@ void fuse_iqueue_init(struct fuse_iqueue *fiq, const struct fuse_iqueue_ops *ops
 	fiq->connected = 1;
 	fiq->ops = ops;
 	fiq->priv = priv;
+	/* The first valid id is FUSE_REQ_ID_STEP */
+	atomic64_set(&fiq->reqctr, FUSE_REQ_ID_STEP);
+	fiq->ucache = alloc_percpu(struct fuse_unique_cache);
+	if (!fiq->ucache)
+		pr_warn("fuse: percpu id cache alloc failed, using shared counter\n");
 }
 EXPORT_SYMBOL_GPL(fuse_iqueue_init);
 
@@ -344,6 +361,7 @@ void fuse_chan_release(struct fuse_chan *fch)
 void fuse_chan_free(struct fuse_chan *fch)
 {
 	WARN_ON(!list_empty(&fch->devices));
+	free_percpu(fch->iq.ucache);
 	kfree(fch->pq_prealloc);
 	kfree(fch);
 }
@@ -1340,7 +1358,7 @@ __releases(fiq->lock)
 	struct fuse_in_header ih = {
 		.opcode = FUSE_FORGET,
 		.nodeid = forget->forget_one.nodeid,
-		.unique = fuse_get_unique_locked(fiq),
+		.unique = fuse_get_unique(fiq),
 		.len = sizeof(ih) + sizeof(arg),
 	};
 
@@ -1369,7 +1387,7 @@ __releases(fiq->lock)
 	struct fuse_batch_forget_in arg = { .count = 0 };
 	struct fuse_in_header ih = {
 		.opcode = FUSE_BATCH_FORGET,
-		.unique = fuse_get_unique_locked(fiq),
+		.unique = fuse_get_unique(fiq),
 		.len = sizeof(ih) + sizeof(arg),
 	};
 
