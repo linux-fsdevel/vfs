@@ -744,8 +744,18 @@ static int __ecryptfs_truncate(struct dentry *dentry, const struct iattr *ia)
 
 	ecryptfs_iattr_to_lower(&lower_ia, ia);
 
+	/*
+	 * truncate(2) comes down with ATTR_SIZE only, while a plain
+	 * filesystem still drops set-user-ID and moves mtime/ctime for it.
+	 * eCryptfs mirrors the lower inode, so the lower file has to be told
+	 * about the times explicitly. The lower size is handled separately,
+	 * on the paths that change it.
+	 */
+	lower_ia.ia_valid &= ~ATTR_SIZE;
+	lower_ia.ia_valid |= ATTR_MTIME | ATTR_CTIME;
+
 	if (unlikely((ia->ia_size == i_size)))
-		return 0;
+		goto notify_lower;
 
 	crypt_stat = &ecryptfs_inode_to_private(inode)->crypt_stat;
 	lower_size_before_truncate =
@@ -778,7 +788,9 @@ static int __ecryptfs_truncate(struct dentry *dentry, const struct iattr *ia)
 		 * new end of the file.
 		 */
 		rc = ecryptfs_write(inode, zero, ia->ia_size - 1, 1);
-		goto out;
+		if (rc)
+			goto out;
+		goto notify_lower_put;
 	}
 
 	if (!(crypt_stat->flags & ECRYPTFS_ENCRYPTED)) {
@@ -815,16 +827,24 @@ static int __ecryptfs_truncate(struct dentry *dentry, const struct iattr *ia)
 	 * need to reduce the size of the lower file.
 	 */
 	if (lower_size_after_truncate >= lower_size_before_truncate)
-		goto out;
+		goto notify_lower_put;
 
 	lower_ia.ia_size = lower_size_after_truncate;
 set_size:
 	lower_ia.ia_valid |= ATTR_SIZE;
+notify_lower_put:
 	inode_lock(d_inode(lower_dentry));
 	rc = notify_change(&nop_mnt_idmap, lower_dentry, &lower_ia, NULL);
 	inode_unlock(d_inode(lower_dentry));
 out:
 	ecryptfs_put_lower_file(inode);
+	return rc;
+
+notify_lower:
+	/* No lower file reference is held on this path. */
+	inode_lock(d_inode(lower_dentry));
+	rc = notify_change(&nop_mnt_idmap, lower_dentry, &lower_ia, NULL);
+	inode_unlock(d_inode(lower_dentry));
 	return rc;
 }
 
