@@ -2666,6 +2666,7 @@ static int attach_recursive_mnt(struct mount *source_mnt,
 	struct mount *top;
 	struct hlist_node *n;
 	int err = 0;
+	bool foreign = false;
 	bool moving = mnt_has_parent(source_mnt);
 
 	/*
@@ -2683,6 +2684,9 @@ static int attach_recursive_mnt(struct mount *source_mnt,
 		user_ns = current->nsproxy->mnt_ns->user_ns;
 	else
 		user_ns = ns->user_ns;
+
+	if (source_mnt->mnt_ns && is_anon_ns(source_mnt->mnt_ns))
+		foreign = source_mnt->mnt_ns->user_ns != user_ns;
 
 	/*
 	 * Preallocate a mountpoint in case the new mounts need to be
@@ -2758,8 +2762,8 @@ static int attach_recursive_mnt(struct mount *source_mnt,
 	hlist_for_each_entry_safe(child, n, &tree_list, mnt_hash) {
 		struct mount *q;
 		hlist_del_init(&child->mnt_hash);
-		/* Notice when we are propagating across user namespaces */
-		if (child->mnt_parent->mnt_ns->user_ns != user_ns)
+		/* Lock the tree when crossing user namespaces. */
+		if (foreign || child->mnt_parent->mnt_ns->user_ns != user_ns)
 			lock_mnt_tree(child);
 		q = __lookup_mnt(&child->mnt_parent->mnt,
 				 child->mnt_mountpoint);
@@ -3592,6 +3596,17 @@ static inline int tree_contains_unbindable(struct mount *mnt)
 	return 0;
 }
 
+static bool tree_contains_shared(struct mount *mnt)
+{
+	struct mount *p;
+
+	for (p = mnt; p; p = next_mnt(p, mnt)) {
+		if (IS_MNT_SHARED(p))
+			return true;
+	}
+	return false;
+}
+
 static int do_set_group(const struct path *from_path, const struct path *to_path)
 {
 	struct mount *from = real_mount(from_path->mnt);
@@ -3840,6 +3855,13 @@ static int do_move_mount(const struct path *old_path,
 		 */
 		if (!anon_ns_root(old))
 			return -EINVAL;
+		/*
+		 * Shared mounts can propagate changes back into their peer
+		 * namespaces. Require authority over the detached source.
+		 */
+		if (tree_contains_shared(old) &&
+		    !ns_capable(old->mnt_ns->user_ns, CAP_SYS_ADMIN))
+			return -EPERM;
 		/*
 		 * Bail out early if the target is within the same namespace -
 		 * subsequent checks would've rejected that, but they lose
