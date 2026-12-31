@@ -110,6 +110,12 @@ struct fuse_req {
 	/** @chan: fuse_chan this request belongs to */
 	struct fuse_chan *chan;
 
+	/**
+	 * @fpq: processing queue of the fuse_dev this request was handed to
+	 * (set together with FR_SENT under fpq->lock)
+	 */
+	struct fuse_pqueue *fpq;
+
 #ifdef CONFIG_FUSE_IO_URING
 	void *ring_entry;
 	void *ring_queue;

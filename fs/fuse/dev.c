@@ -710,11 +710,74 @@ bool fuse_remove_pending_req(struct fuse_req *req, spinlock_t *lock)
 	return false;
 }
 
+/*
+ * The caller will not return to userspace: it was killed (the SIGKILL may
+ * already have been dequeued by get_signal()) or it is dumping core, which
+ * always ends in the death of the thread group.  Both set SIGNAL_GROUP_EXIT.
+ */
+static bool fuse_caller_dying(void)
+{
+	return fatal_signal_pending(current) ||
+	       (current->signal->flags & SIGNAL_GROUP_EXIT);
+}
+
+/*
+ * Take back a request that was already handed to userspace: remove it from
+ * the processing queue and finish it with @err.  The server's eventual reply
+ * will then fail with -ENOENT.
+ *
+ * Returns false if the request is still being copied out by
+ * fuse_dev_do_read() (not FR_SENT yet), is being replied to right now
+ * (FR_LOCKED), or is already finished or shut down, in which case the
+ * caller has to wait.
+ */
+static bool fuse_take_sent_request(struct fuse_req *req, int err)
+{
+	/*
+	 * Set together with FR_SENT by fuse_dev_do_read(); NULL for requests
+	 * that never went through a fuse_dev (virtio-fs, io_uring).
+	 */
+	struct fuse_pqueue *fpq = READ_ONCE(req->fpq);
+
+	if (!fpq)
+		return false;
+
+	spin_lock(&fpq->lock);
+	if (!test_bit(FR_SENT, &req->flags) || test_bit(FR_LOCKED, &req->flags)) {
+		spin_unlock(&fpq->lock);
+		return false;
+	}
+	clear_bit(FR_SENT, &req->flags);
+	list_del_init(&req->list);
+	set_bit(FR_PRIVATE, &req->flags);
+	req->out.h.error = err;
+	spin_unlock(&fpq->lock);
+
+	/*
+	 * Drops the processing-queue reference taken in fuse_dev_do_read();
+	 * the caller still holds its own reference and puts it after
+	 * fuse_chan_send() returns.
+	 */
+	fuse_request_end(req);
+	return true;
+}
+
 static void request_wait_answer(struct fuse_req *req)
 {
 	struct fuse_chan *fch = req->chan;
 	struct fuse_iqueue *fiq = &fch->iq;
 	int err;
+
+	/*
+	 * A dying caller of a killable request does not wait for the reply:
+	 * remove the request while it is still pending, or take it back
+	 * once it has been sent.
+	 */
+	if (req->args->killable && fuse_caller_dying() &&
+	    !test_bit(FR_URING, &req->flags) &&
+	    (fuse_remove_pending_req(req, &fiq->lock) ||
+	     fuse_take_sent_request(req, -EINTR)))
+		return;
 
 	if (!fch->no_interrupt) {
 		/* Any signal may interrupt this */
@@ -756,7 +819,24 @@ wait_for_finish:
 	/*
 	 * Either request is already in userspace, or it was forced.
 	 * Wait it out.
+	 *
+	 * Exception: a dying caller of a killable request (a data read or
+	 * a close, which hold no VFS locks) takes it back instead of waiting
+	 * for a reply that may never arrive.  The wait is killable so that a
+	 * fatal signal arriving here, after the interruptible stages, is
+	 * still seen; taking the request back fails only while the reply is
+	 * being written, which finishes the request anyway.
 	 */
+	if (req->args->killable && !test_bit(FR_URING, &req->flags) &&
+	    !test_bit(FR_FINISHED, &req->flags)) {
+		err = wait_event_killable(req->waitq,
+					  test_bit(FR_FINISHED, &req->flags) ||
+					  fuse_caller_dying());
+		if (!test_bit(FR_FINISHED, &req->flags) &&
+		    fuse_take_sent_request(req, -EINTR))
+			return;
+	}
+
 	wait_event(req->waitq, test_bit(FR_FINISHED, &req->flags));
 }
 
@@ -1533,6 +1613,7 @@ static ssize_t fuse_dev_do_read(struct fuse_dev *fud, struct file *file,
 	}
 	hash = fuse_req_hash(req->in.h.unique);
 	list_move_tail(&req->list, &fpq->processing[hash]);
+	req->fpq = fpq;
 	__fuse_get_request(req);
 	set_bit(FR_SENT, &req->flags);
 	trace_fuse_request_sent(req);

@@ -508,6 +508,8 @@ static int fuse_flush(struct file *file, fl_owner_t id)
 	args.in_args[0].size = sizeof(inarg);
 	args.in_args[0].value = &inarg;
 	args.force = true;
+	/* Close holds no VFS locks; a dying caller need not wait. */
+	args.killable = true;
 
 	err = fuse_simple_request(fm, &args);
 	if (err == -ENOSYS) {
@@ -625,6 +627,11 @@ void fuse_read_args_fill(struct fuse_io_args *ia, struct file *file, loff_t pos,
 	args->out_numargs = 1;
 	args->out_args[0].size = count;
 	args->zero_copy = ff->open_flags & FOPEN_IO_URING_ZERO_COPY;
+	/*
+	 * A data read is not serialized against other requests with VFS
+	 * locks, so a dying caller does not have to wait for the reply.
+	 */
+	args->killable = true;
 }
 
 static void fuse_release_user_pages(struct fuse_args_pages *ap, ssize_t nres,
