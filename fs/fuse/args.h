@@ -43,6 +43,12 @@ struct fuse_args {
 	bool abort_on_kill:1;
 	/* server requested io-uring zero-copy for this op */
 	bool zero_copy:1;
+	/*
+	 * A sent request of this kind holds no VFS state that has to be kept
+	 * until the reply arrives, so a caller killed by a fatal signal may
+	 * take it back instead of waiting for the reply.
+	 */
+	bool killable:1;
 	struct fuse_in_arg in_args[4];
 	struct fuse_arg out_args[2];
 	void (*end)(struct fuse_args *args, int error);
