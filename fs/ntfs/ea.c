@@ -898,6 +898,19 @@ static int ntfs_validate_fattr(struct ntfs_inode *ni, __le32 fattr)
 	if (NInoWofCompressed(ni) && ((ni->flags ^ fattr) & wof_flags))
 		return -EPERM;
 
+	/*
+	 * The driver cannot create or destroy a $REPARSE_POINT attribute,
+	 * so the flag may only be set on an inode that already is a
+	 * reparse point and may not be cleared on one that is.  Setting it
+	 * without the attribute makes ntfs_read_locked_inode() treat the
+	 * inode as corrupt from the next mount on; clearing it on a real
+	 * reparse point leaves the attribute and its index entry behind,
+	 * and the inode is then classified as a plain file or directory
+	 * with i_mode taken from those leftovers.
+	 */
+	if ((ni->flags ^ fattr) & FILE_ATTR_REPARSE_POINT)
+		return -EINVAL;
+
 	return 0;
 }
 
